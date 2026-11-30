@@ -5,7 +5,7 @@
 **Training-free refusal removal for local LLMs — one command, pure Rust.**
 
 ![Rust](https://img.shields.io/badge/rust-1.75%2B-orange?logo=rust)
-![License](https://img.shields.io/badge/license-MIT-blue)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![Backends](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA%20%7C%20Metal-informational)
 ![Formats](https://img.shields.io/badge/io-safetensors%20%7C%20GGUF-informational)
 ![Tests](https://img.shields.io/badge/tests-10%2F10-brightgreen)
@@ -21,6 +21,22 @@ held-out prompts, keeps the winner, and writes a ready-to-load model.
 No Python. No PyTorch. No training. No `llama.cpp`.
 
 </div>
+
+---
+
+> [!WARNING]
+> **For research use only.**
+>
+> Mammon deliberately removes safety behaviour from language models. It is
+> published for security research, red-teaming and the study of model alignment.
+>
+> **You are solely responsible for how you use it and for any model you produce
+> with it.** The author accepts no responsibility or liability for any harm,
+> unlawful use, misuse or damage of any kind arising from the use of this
+> software or of models created with it. Do not deploy ablated models to the
+> public or to end users. Comply with the licence of every model you modify and
+> with the laws of your jurisdiction; abliteration of some models or for some
+> purposes may be illegal where you live.
 
 ---
 
@@ -197,4 +213,6 @@ comes from
 
 ## License
 
-MIT © Adam Lange
+Apache License 2.0 © Adam Lange — see [LICENSE](LICENSE).
+
+Use of this software is at your own risk and subject to the disclaimer above.

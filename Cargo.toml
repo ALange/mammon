@@ -3,7 +3,7 @@ name = "mammon"
 version = "0.1.0"
 edition = "2021"
 description = "Training-free refusal removal (abliteration) for local LLMs"
-license = "MIT"
+license = "Apache-2.0"
 
 [features]
 default = []
