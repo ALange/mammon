@@ -197,6 +197,27 @@ Error: Qwen4ExpForCausalLM uses per-layer n-gram embeddings (PLE), QSA token-ind
 attention — Mammon does not implement this architecture.
 ```
 
+The remaining work, in the order it must be done (QSA is the gate — the reference
+constructs it unconditionally, so no Qwen4 forward exists without it):
+
+1. **QSA indexer** (`indexer_n_heads`, `indexer_kv_heads`, `indexer_head_dim`,
+   `indexer_budget`, `indexer_compress_ratio`; tensors
+   `self_attn.indexer.index_qk_proj/q_layernorm/k_layernorm`).
+   Per full-attention layer: project `index_qk_proj(hidden)` into index queries plus
+   token keys, layer-norm the queries, rotate them with the model's rope tables at
+   the current positions. Group the *visible* (unmasked) token keys into blocks of
+   `compress_ratio`, average each block, layer-norm and rotate it at the block's
+   first position. Score each block as `sum_heads relu(q · block_key) / sqrt(hd)`,
+   keep the top `indexer_budget / compress_ratio` blocks, then take their raw token
+   indices plus the trailing partial block. Finally build an additive mask (0 for
+   selected, −inf elsewhere) and **add it to the causal mask** before softmax.
+2. **HC validation** — once QSA exists a reference model can be built at all;
+   compare logits against a tiny `Qwen4ExpTextModel` (`hc_count=2`, indexer fields
+   set, `ple_layer_ids=None`).
+3. **PLE + n‑gram** — only if a real config has a non-empty `ple_layer_ids`; the
+   hashed n‑gram tables need the splitmix64-derived per-layer multipliers and the
+   per-layer conv reproduced exactly.
+
 ## Platform notes
 
 ```sh

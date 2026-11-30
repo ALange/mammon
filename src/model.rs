@@ -804,8 +804,14 @@ impl Model {
         let hc = |name: &str| -> Result<Hc> {
             Ok(Hc {
                 norm: any_linear(vb, &format!("{name}.hc_norm.weight"))?,
-                mix_down: W::Dense(any_linear(vb, &format!("{name}.input_mix_weight_down.weight"))?),
-                mix_up: W::Dense(any_linear(vb, &format!("{name}.input_mix_weight_up.weight"))?),
+                mix_down: W::Dense(any_linear(
+                    vb,
+                    &format!("{name}.input_mix_weight_down.weight"),
+                )?),
+                mix_up: W::Dense(any_linear(
+                    vb,
+                    &format!("{name}.input_mix_weight_up.weight"),
+                )?),
                 inject: vb
                     .contains_tensor(&format!("{name}.block_inject_weight.weight"))
                     .then(|| any_linear(vb, &format!("{name}.block_inject_weight.weight")))
@@ -1061,7 +1067,8 @@ impl Model {
 
         // Qwen4-Exp mixes the hyper-connection streams back to hidden_size here;
         // the mixer carries its own norm, so `model.norm` is not applied.
-        let hf_out = match (&w.hc_out, cfg.is_hyper()) {            (Some(hc), true) => {
+        let hf_out = match (&w.hc_out, cfg.is_hyper()) {
+            (Some(hc), true) => {
                 let (mixed, _) = self.hc_apply(hc, &x)?;
                 last_row(&mixed)?
             }
@@ -1106,7 +1113,10 @@ impl Model {
         let hc_count = self.cfg.hc_count();
         let (b, t, _) = x.dims3()?;
         let normed = self.norm_grouped(x, &hc.norm, self.cfg.hidden_size)?;
-        let low = hc.mix_down.mm(&normed)?.affine(1.0 / hc_count as f64, 0.0)?;
+        let low = hc
+            .mix_down
+            .mm(&normed)?
+            .affine(1.0 / hc_count as f64, 0.0)?;
         let mixed_w = ops::sigmoid(&hc.mix_up.mm(&ops::silu(&low)?)?)?;
         let mixed_w = mixed_w.reshape((b, t, hc_count, self.cfg.hidden_size))?;
         let streams = normed.reshape((b, t, hc_count, self.cfg.hidden_size))?;
@@ -1123,10 +1133,17 @@ impl Model {
 
     /// Add a block output back into the residual, scattering it across streams
     /// when hyper-connections are active.
-    fn hc_block_add(&self, residual: &Tensor, out: &Tensor, inj: &Option<Tensor>) -> Result<Tensor> {
+    fn hc_block_add(
+        &self,
+        residual: &Tensor,
+        out: &Tensor,
+        inj: &Option<Tensor>,
+    ) -> Result<Tensor> {
         match inj {
-            Some(i) => Ok((residual
-                + &inject_streams(out, i, self.cfg.hc_count(), self.cfg.hidden_size)?)?),
+            Some(i) => {
+                Ok((residual
+                    + &inject_streams(out, i, self.cfg.hc_count(), self.cfg.hidden_size)?)?)
+            }
             None => Ok((residual + out)?),
         }
     }
