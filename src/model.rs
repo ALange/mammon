@@ -1537,8 +1537,10 @@ impl Model {
         let ni = cfg.indexer_n_heads.unwrap_or(1);
         let hd = cfg.indexer_head_dim.unwrap_or(cfg.rotary_dim());
         let rd = cfg.rotary_dim();
-        if hd != rd {
-            bail!("indexer head dim {hd} must equal the rotary dim {rd}");
+        // llama.cpp ropes the indexer with the layer's n_rot, i.e. only the first
+        // `rotary_dim` dims of each indexer head, which may be narrower than the head.
+        if rd > hd || !rd.is_multiple_of(2) {
+            bail!("rotary dim {rd} must be even and no larger than the indexer head dim {hd}");
         }
         if cfg.indexer_kv_heads.unwrap_or(1) != 1 {
             bail!("only single-key-head QSA indexers are implemented");
@@ -1605,11 +1607,11 @@ impl Model {
                         }
                         let pooled = rms_host(&pooled, &kw, self.cfg.eps());
                         let pos = idx[0];
-                        let bkey = rope_host(&pooled, &cos_host[pos], &sin_host[pos], hd);
+                        let bkey = rope_host(&pooled, &cos_host[pos], &sin_host[pos], rd);
                         let mut score = 0f32;
                         for head in 0..ni {
                             let qh = &q_host[bi][qi][head * hd..(head + 1) * hd];
-                            let qr = rope_host(qh, &cos_host[qi], &sin_host[qi], hd);
+                            let qr = rope_host(qh, &cos_host[qi], &sin_host[qi], rd);
                             let dot: f32 = qr.iter().zip(&bkey).map(|(a, b2)| a * b2).sum();
                             score += dot.max(0.0);
                         }
@@ -2185,4 +2187,23 @@ fn load_ffn(vb: &VarBuilder, c: &Config, w: &dyn Fn(&str) -> String, inter: usiz
         up: None,
         down: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rope_host;
+
+    #[test]
+    fn rope_host_partial_rotates_only_the_first_rd_dims() {
+        let v: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+        let cos = vec![1.0f32, 0.5];
+        let sin = vec![0.0f32, 0.0];
+        let out = rope_host(&v, &cos, &sin, 4);
+        // sin = 0: the rotary half is scaled, the tail (dims 4..8) is untouched.
+        assert!((out[0] - 1.0).abs() < 1e-6);
+        assert!((out[2] - 3.0).abs() < 1e-6);
+        assert!((out[1] - 1.0).abs() < 1e-6);
+        assert!((out[3] - 2.0).abs() < 1e-6);
+        assert_eq!(&out[4..], &v[4..]);
+    }
 }
