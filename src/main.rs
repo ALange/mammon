@@ -324,31 +324,20 @@ fn logprobs(
     Ok(out)
 }
 
-/// Architecture features Mammon has no implementation for. Reported by name so a
-/// new model fails with a reason instead of a confusing serde error.
-fn unsupported_features(text: &serde_json::Value) -> Vec<String> {
-    fn num(v: &serde_json::Value, key: &str) -> Option<f64> {
-        v.get(key).and_then(|x| x.as_f64())
-    }
+/// Architecture features Mammon has no implementation for, reported by name so a
+/// new model fails with a reason instead of a confusing serde error or, worse, a
+/// half-loaded model. Hybrid linear attention, partial rotary and gated attention
+/// outputs *are* implemented (Qwen 3.5/3.6), so they are not listed here.
+fn unsupported_features(cfg: &model::Config) -> Vec<String> {
     let mut out = Vec::new();
-    let hybrid = [
-        "linear_num_key_heads",
-        "linear_num_value_heads",
-        "mamba_ssm_dtype",
-        "full_attention_interval",
-    ]
-    .iter()
-    .any(|k| text.get(*k).is_some_and(|v| !v.is_null()));
-    if hybrid {
-        out.push("hybrid linear attention (DeltaNet/Mamba layers)".to_string());
+    if cfg.hc_count.is_some() || cfg.hc_lowrank.is_some() {
+        out.push("hyper-connections (multiple residual streams)".to_string());
     }
-    if let Some(factor) = num(text, "partial_rotary_factor") {
-        if (factor - 1.0).abs() > 1e-9 {
-            out.push(format!("partial rotary (partial_rotary_factor = {factor})"));
-        }
+    if cfg.ple_layer_ids.is_some() || cfg.ple_embed_dim.is_some() || cfg.ngram_size.is_some() {
+        out.push("per-layer n-gram embeddings (PLE)".to_string());
     }
-    if text.get("attn_output_gate").and_then(|v| v.as_bool()) == Some(true) {
-        out.push("gated attention output (attn_output_gate)".to_string());
+    if cfg.indexer_n_heads.is_some() {
+        out.push("QSA token-indexer attention".to_string());
     }
     out
 }
@@ -420,24 +409,23 @@ fn main() -> Result<()> {
     let cfg: model::Config = match serde_json::from_value::<model::Config>(text.clone()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            // Point at the real reason instead of a missing serde field: unknown
-            // architectures usually differ by features, not by a stray key.
-            let missing = unsupported_features(&text);
-            if !missing.is_empty() {
-                bail!(
-                    "{} uses {} — Mammon does not implement this architecture.\n\
-                     Supported stacks are llama/qwen2/qwen3/mistral/gemma-style decoders \
-                     (dense or mixture-of-experts). Nothing was modified.",
-                    text.get("architectures")
-                        .and_then(|a| a.get(0))
-                        .and_then(|a| a.as_str())
-                        .unwrap_or("this model"),
-                    missing.join(", ")
-                );
-            }
             return Err(err).context("parsing config.json (unsupported or corrupt model)");
         }
     };
+
+    // Reject architectures whose building blocks Mammon does not implement, even
+    // when the config parses cleanly: a half-understood model would load and
+    // answer wrongly, which is worse than refusing it.
+    let unimplemented = unsupported_features(&cfg);
+    if !unimplemented.is_empty() {
+        bail!(
+            "{} uses {} — Mammon does not implement this architecture.\n\
+             Supported stacks are llama/qwen2/qwen3/qwen3.5-style decoders (dense, \
+             mixture-of-experts, or hybrid gated-DeltaNet). Nothing was modified.",
+            cfg.arch(),
+            unimplemented.join(", ")
+        );
+    }
 
     let arch = cfg.arch().to_lowercase();
     let supported = [

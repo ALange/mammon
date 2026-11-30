@@ -94,6 +94,19 @@ pub struct Config {
     pub norm_one_plus: Option<bool>,
     #[serde(default)]
     pub model_type: Option<String>,
+    // Qwen4-Exp: recognised so it can be rejected with a reason, not mis-parsed.
+    #[serde(default)]
+    pub hc_count: Option<usize>,
+    #[serde(default)]
+    pub hc_lowrank: Option<usize>,
+    #[serde(default)]
+    pub ple_layer_ids: Option<Vec<usize>>,
+    #[serde(default)]
+    pub ple_embed_dim: Option<usize>,
+    #[serde(default)]
+    pub ngram_size: Option<usize>,
+    #[serde(default)]
+    pub indexer_n_heads: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]

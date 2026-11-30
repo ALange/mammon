@@ -185,6 +185,17 @@ Numbers here come from runs on this repo, not from a model card.
 | qwen3.5 / qwen3.6 (`qwen35moe`) | hybrid gated-DeltaNet + full attention, partial RoPE, fused q+gate, 256-expert MoE |
 | GGUF | any of the above, Q4_0…Q6_K / F16 / BF16 |
 
+Not implemented: **Qwen4‑Exp** (`qwen4_exp`). It adds hyper‑connections (multiple
+residual streams with grouped norms and low‑rank mixing), per‑layer n‑gram
+embeddings (PLE) and a QSA token‑indexer on attention. Mammon recognises the
+config and refuses it by name rather than loading it wrongly:
+
+```text
+Error: Qwen4ExpForCausalLM uses hyper-connections (multiple residual streams),
+per-layer n-gram embeddings (PLE), QSA token-indexer attention — Mammon does not
+implement this architecture.
+```
+
 ## Platform notes
 
 ```sh
