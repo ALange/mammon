@@ -232,6 +232,15 @@ impl Model {
                  config.json does not declare, so they would load empty"
             );
         }
+        // Ple.embedding is a dense lookup table; the real fused PLE table is far too
+        // large to dequantize, and no quantized row lookup exists yet.
+        if c.ple_layer_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+            bail!(
+                "--quantized does not support PLE: the fused n-gram table \
+                 (per_layer_token_embd) cannot be dequantized; run without --quantized \
+                 if the table fits in RAM"
+            );
+        }
         let prefix = if q
             .matrices
             .contains_key("model.layers.0.self_attn.q_proj.weight")

@@ -2047,10 +2047,18 @@ pub(crate) fn load_ple(
     let padded = total.div_ceil(divisor) * divisor;
     let ple_dim = c.ple_embed_dim.context("PLE layer without ple_embed_dim")?;
     let head_dim = ple_dim / nheads;
+    // HF stores one row per head (head_dim wide); llama.cpp fuses all heads into
+    // ple_embed_dim-wide rows in a single global table.
+    let table = tensor(&w("ple.ple_embedding.ngram_embedding.weight"))?;
+    let (rows, width) = table.dims2()?;
+    if rows != padded as usize || (width != head_dim && width != ple_dim) {
+        bail!(
+            "PLE n-gram table is {rows}x{width}, expected {padded}x{head_dim} (HF) or \
+             {padded}x{ple_dim} (GGUF)"
+        );
+    }
     Ok(Ple {
-        // Reshape also validates that the table has the size the config implies.
-        embedding: tensor(&w("ple.ple_embedding.ngram_embedding.weight"))?
-            .reshape((padded as usize, head_dim))?,
+        embedding: table,
         key_proj: mat(&w("ple.key_proj.weight"))?,
         value_proj: mat(&w("ple.value_proj.weight"))?,
         norm_key: tensor(&w("ple.norm_key.weight"))?,

@@ -70,6 +70,16 @@ fn floats(m: &HashMap<String, Value>, key: &str) -> Vec<f32> {
     }
 }
 
+fn ints(m: &HashMap<String, Value>, key: &str) -> Vec<u64> {
+    match get(m, key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| as_f64(v).map(|x| x as u64))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn unk_id(m: &HashMap<String, Value>, tokens: &[String]) -> Option<usize> {
     scalar(m, "tokenizer.ggml.unknown_token_id")
         .map(|v| v as usize)
@@ -488,6 +498,8 @@ fn hf_arch(arch: &str) -> (&'static str, &'static str) {
         // converter's "qwen35" family; the MoE one carries experts.
         "qwen35" => ("Qwen3_5ForCausalLM", "qwen3_5"),
         "qwen35moe" => ("Qwen3_5MoeForCausalLM", "qwen3_5_moe"),
+        // Qwen4-Exp: hyper-connections + QSA indexer + PLE.
+        "qwen4exp" => ("Qwen4ForCausalLM", "qwen4_exp"),
         "mistral" => ("MistralForCausalLM", "mistral"),
         "mixtral" => ("MixtralForCausalLM", "mixtral"),
         _ => ("LlamaForCausalLM", "llama"),
@@ -504,6 +516,60 @@ pub fn convert(path: &Path, tokenizer: Option<&Path>) -> Result<PathBuf> {
 /// model can be run with its quantized blocks kept resident.
 pub fn prepare_quantized(path: &Path, tokenizer: Option<&Path>) -> Result<PathBuf> {
     convert_impl(path, tokenizer, false)
+}
+
+/// Qwen4-Exp block parameters, using the keys llama.cpp writes for `qwen4exp`
+/// (verified against unsloth/Qwen3.8-Flash-Next). `ple.layers` is 0-based in GGUF
+/// and 1-based in the model config; the per-layer compress ratios collapse to the
+/// single full-attention value the indexer uses.
+fn insert_qwen4_meta(
+    meta: &HashMap<String, Value>,
+    arch: &str,
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let key = |suffix: &str| format!("{arch}.{suffix}");
+    for (suffix, field) in [
+        ("hyper_connection.count", "hc_count"),
+        ("hyper_connection.low_rank", "hc_lowrank"),
+        ("attention.indexer.head_count", "indexer_n_heads"),
+        ("attention.indexer.key_length", "indexer_head_dim"),
+        ("attention.indexer.top_k", "indexer_budget"),
+        ("ple.ngram_size", "ngram_size"),
+        ("ple.heads_per_ngram", "heads_per_ngram"),
+        ("ple.conv_kernel", "ple_conv_kernel_size"),
+        ("embedding_length_per_layer_input", "ple_embed_dim"),
+    ] {
+        if let Some(v) = scalar(meta, &key(suffix)) {
+            obj.insert(field.into(), serde_json::json!(v as usize));
+        }
+    }
+    let ratio = ints(meta, &key("attention.compress_ratios"))
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    if ratio > 0 {
+        obj.insert(
+            "indexer_compress_ratio".into(),
+            serde_json::json!(ratio as usize),
+        );
+    }
+    let ple_layers: Vec<usize> = ints(meta, &key("ple.layers"))
+        .into_iter()
+        .map(|i| i as usize + 1)
+        .collect();
+    if !ple_layers.is_empty() {
+        obj.insert("ple_layer_ids".into(), serde_json::json!(ple_layers));
+    }
+    for (suffix, field) in [
+        ("ple.head_offsets", "ple_head_offsets"),
+        ("ple.head_vocab_sizes", "ple_head_vocab_sizes"),
+        ("ple.layer_multipliers", "ple_layer_multipliers"),
+    ] {
+        let v = ints(meta, &key(suffix));
+        if !v.is_empty() {
+            obj.insert(field.into(), serde_json::json!(v));
+        }
+    }
 }
 
 /// Fail closed: if the config declares Qwen4-Exp blocks (hyper-connections, PLE,
@@ -640,6 +706,18 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
                         out.insert(
                             format!("model.layers.{layer}.mlp.experts.{e}.{hf}.weight"),
                             slice,
+                        );
+                    }
+                }
+                // A single fused PLE table shared by the (normally one) PLE layer;
+                // GGUF stores the layer index 0-based and the model config is 1-based.
+                "per_layer_token_embd.weight" => {
+                    if let Some(&first) = ints(meta, &format!("{arch}.ple.layers")).first() {
+                        out.insert(
+                            format!(
+                                "model.layers.{first}.ple.ple_embedding.ngram_embedding.weight"
+                            ),
+                            t,
                         );
                     }
                 }
@@ -834,6 +912,9 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
             );
         }
     }
+    // Qwen4-Exp block parameters the loader needs to rebuild the hyper-connections,
+    // indexer and PLE blocks (the values are not derivable from shapes alone).
+    insert_qwen4_meta(meta, &arch, obj);
     fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
     // --- tokenizer ---------------------------------------------------------
@@ -1003,5 +1084,166 @@ mod qwen4_verify_tests {
         let has = |n: &str| hc_and_ple(n) || n == "model.layers.1.self_attn.indexer.q_proj.weight";
         let err = verify_qwen4(&cfg(), &has).unwrap_err().to_string();
         assert!(err.contains("index_qk_proj"), "{err}");
+    }
+}
+
+/// Grounded in the real headers of unsloth/Qwen3.8-Flash-Next (qwen4exp).
+#[cfg(test)]
+mod qwen4_real_meta_tests {
+    use super::{hf_name, insert_qwen4_meta, verify_qwen4};
+    use crate::model::Config;
+    use candle_core::quantized::gguf_file::Value;
+    use std::collections::HashMap;
+
+    fn arr(vs: &[u32]) -> Value {
+        Value::Array(vs.iter().map(|v| Value::U32(*v)).collect())
+    }
+
+    fn real_meta() -> HashMap<String, Value> {
+        let mut m = HashMap::new();
+        for (k, v) in [
+            ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 320),
+            ("attention.indexer.head_count", 4),
+            ("attention.indexer.key_length", 128),
+            ("attention.indexer.top_k", 2048),
+            ("ple.ngram_size", 3),
+            ("ple.heads_per_ngram", 8),
+            ("ple.conv_kernel", 4),
+            ("embedding_length_per_layer_input", 160),
+        ] {
+            m.insert(format!("qwen4exp.{k}"), Value::U32(v));
+        }
+        m.insert(
+            "qwen4exp.attention.compress_ratios".into(),
+            arr(&[0, 0, 0, 4]),
+        );
+        m.insert("qwen4exp.ple.layers".into(), arr(&[1]));
+        m.insert(
+            "qwen4exp.ple.head_offsets".into(),
+            arr(&[0, 20000003, 40000026, 60000059]),
+        );
+        m.insert(
+            "qwen4exp.ple.head_vocab_sizes".into(),
+            arr(&[20000003, 20000023, 20000033, 20000047]),
+        );
+        m.insert(
+            "qwen4exp.ple.layer_multipliers".into(),
+            arr(&[
+                23703573157769u64 as u32,
+                20109073645365u64 as u32,
+                8052911324071u64 as u32,
+            ]),
+        );
+        m
+    }
+
+    #[test]
+    fn metadata_becomes_a_usable_config() {
+        let mut cfg = serde_json::json!({
+            "hidden_size": 2560,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 24,
+            "intermediate_size": 6144,
+            "full_attention_interval": 4,
+        });
+        insert_qwen4_meta(&real_meta(), "qwen4exp", cfg.as_object_mut().unwrap());
+        let c: Config = serde_json::from_value(cfg).unwrap();
+        assert_eq!(c.hc_count, Some(4));
+        assert_eq!(c.hc_lowrank, Some(320));
+        assert_eq!(c.indexer_n_heads, Some(4));
+        assert_eq!(c.indexer_head_dim, Some(128));
+        assert_eq!(c.indexer_budget, Some(2048));
+        assert_eq!(c.indexer_compress_ratio, Some(4));
+        // 0-based GGUF layer 1 becomes 1-based config layer 2.
+        assert_eq!(c.ple_layer_ids, Some(vec![2]));
+        assert_eq!(c.ngram_size, Some(3));
+        assert_eq!(c.heads_per_ngram, Some(8));
+        assert_eq!(c.ple_conv_kernel_size, Some(4));
+        assert_eq!(c.ple_embed_dim, Some(160));
+        assert_eq!(c.ple_layer_multipliers.as_ref().map(Vec::len), Some(3));
+        // Full attention every 4th block; the indexer lives there.
+        assert!(c.is_linear_layer(2));
+        assert!(!c.is_linear_layer(3));
+        // A complete block set (split indexer included) satisfies the verifier.
+        let has = |n: &str| {
+            n.ends_with(".hc_norm.weight")
+                || n.ends_with(".ple.key_proj.weight")
+                || n.ends_with(".indexer.q_proj.weight")
+                || n.ends_with(".indexer.k_proj.weight")
+                || n.ends_with("index_qk_proj.weight")
+        };
+        verify_qwen4(&c, &has).unwrap();
+    }
+
+    #[test]
+    fn every_real_tensor_role_maps_to_a_model_name() {
+        let suffixes = [
+            "attn_gate.weight",
+            "attn_k.weight",
+            "attn_k_norm.weight",
+            "attn_output.weight",
+            "attn_q.weight",
+            "attn_q_norm.weight",
+            "attn_qkv.weight",
+            "attn_v.weight",
+            "ffn_down_shexp.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_inp_shexp.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight",
+            "hc_attn_down.weight",
+            "hc_attn_inject.weight",
+            "hc_attn_norm.weight",
+            "hc_attn_up.weight",
+            "hc_ffn_down.weight",
+            "hc_ffn_inject.weight",
+            "hc_ffn_norm.weight",
+            "hc_ffn_up.weight",
+            "indexer.k_norm.weight",
+            "indexer.k_proj.weight",
+            "indexer.q_norm.weight",
+            "indexer.q_proj.weight",
+            "ple_conv1d.weight",
+            "ple_key.weight",
+            "ple_norm_conv.weight",
+            "ple_norm_key.weight",
+            "ple_norm_query.weight",
+            "ple_value.weight",
+            "ssm_a",
+            "ssm_alpha.weight",
+            "ssm_beta.weight",
+            "ssm_conv1d.weight",
+            "ssm_dt.bias",
+            "ssm_norm.weight",
+            "ssm_out.weight",
+        ];
+        for s in suffixes {
+            assert!(
+                hf_name(&format!("blk.0.{s}")).is_some(),
+                "unmapped blk.0.{s}"
+            );
+        }
+        for g in [
+            "token_embd.weight",
+            "output.weight",
+            "output_hc_down.weight",
+        ] {
+            assert!(hf_name(g).is_some(), "unmapped {g}");
+        }
+        assert_eq!(
+            hf_name("blk.3.hc_attn_down.weight").as_deref(),
+            Some("model.layers.3.attn_hyper_connection.input_mix_weight_down.weight")
+        );
+        assert_eq!(
+            hf_name("blk.3.indexer.k_proj.weight").as_deref(),
+            Some("model.layers.3.self_attn.indexer.k_proj.weight")
+        );
+        assert_eq!(
+            hf_name("blk.1.ple_conv1d.weight").as_deref(),
+            Some("model.layers.1.ple.conv1d.weight")
+        );
+        // The fused PLE table is global; the loader places it on the PLE layer.
+        assert!(hf_name("per_layer_token_embd.weight").is_none());
     }
 }
