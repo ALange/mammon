@@ -221,7 +221,7 @@ fn cache_dir(path: &Path) -> Result<PathBuf> {
     Ok(root.join(format!("gguf-{stem}-{size}-{mtime}")))
 }
 
-/// GGUF tensor name -> Hugging Face name. `None` for tensors Mammon does not use.
+// GGUF tensor name -> Hugging Face name. `None` for tensors Mammon does not use.
 
 /// A GGUF file, or the set of shards a split checkpoint is distributed across.
 ///
@@ -545,9 +545,12 @@ pub(crate) fn verify_qwen4(cfg: &crate::model::Config, has: &dyn Fn(&str) -> boo
             if cfg.is_linear_layer(i) {
                 continue;
             }
-            let n = format!("model.layers.{i}.self_attn.indexer.index_qk_proj.weight");
-            if !has(&n) {
-                missing.push(n);
+            // Some converters emit the fused matrix; others keep q and k apart.
+            let p = format!("model.layers.{i}.self_attn.indexer");
+            let present = has(&format!("{p}.index_qk_proj.weight"))
+                || (has(&format!("{p}.q_proj.weight")) && has(&format!("{p}.k_proj.weight")));
+            if !present {
+                missing.push(format!("{p}.index_qk_proj.weight"));
             }
         }
     }
@@ -676,8 +679,10 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
         }
     }
 
-    // Fail closed if the config declares blocks whose weights did not map.
-    {
+    // Fail closed if the config declares blocks whose weights did not map. The
+    // quantized loader verifies the real names itself, so only the dequantising
+    // path (where `out` holds the mapped tensors) can check here.
+    if write_weights {
         let mapped = out.clone();
         let cfg_value = serde_json::json!({
             "hidden_size": scalar(meta, &format!("{arch}.embedding_length")).unwrap_or(0.0) as usize,
@@ -956,5 +961,47 @@ mod shard_tests {
         let p = Path::new("/tmp/qwen05-q4km.gguf");
         let found = shard_paths(p).unwrap();
         assert_eq!(found, vec![p.to_path_buf()]);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_verify_tests {
+    use super::verify_qwen4;
+    use crate::model::Config;
+
+    fn cfg() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "layer_types": ["linear_attention", "qwen_sparse_attention"],
+            "hc_count": 2,
+            "indexer_n_heads": 1,
+            "ple_layer_ids": [1],
+            "ple_embed_dim": 32,
+        }))
+        .unwrap()
+    }
+
+    fn hc_and_ple(n: &str) -> bool {
+        n.ends_with(".hc_norm.weight") || n.ends_with(".ple.key_proj.weight")
+    }
+
+    #[test]
+    fn accepts_split_indexer_and_complete_blocks() {
+        let has = |n: &str| {
+            hc_and_ple(n)
+                || n == "model.layers.1.self_attn.indexer.q_proj.weight"
+                || n == "model.layers.1.self_attn.indexer.k_proj.weight"
+        };
+        verify_qwen4(&cfg(), &has).unwrap();
+    }
+
+    #[test]
+    fn rejects_half_mapped_indexer() {
+        let has = |n: &str| hc_and_ple(n) || n == "model.layers.1.self_attn.indexer.q_proj.weight";
+        let err = verify_qwen4(&cfg(), &has).unwrap_err().to_string();
+        assert!(err.contains("index_qk_proj"), "{err}");
     }
 }

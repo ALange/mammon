@@ -6,7 +6,7 @@
 //! ablation dequantizes only the individual matrices it rewrites before
 //! re-quantizing them on the target device.
 
-use crate::gguf::Shards;
+use crate::gguf::{hf_name, verify_qwen4, Shards};
 use anyhow::{bail, Context, Result};
 use candle_core::quantized::{GgmlDType, QStorage, QTensor};
 use candle_core::{DType, Device, Tensor};
@@ -15,8 +15,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::gguf::hf_name;
-use crate::model::{Expert, Ffn, Layer, LinearAttn, Model, Weights, W};
+use crate::model::{Config, Expert, Ffn, Hc, Indexer, Layer, LinearAttn, Model, Ple, Weights, W};
 
 /// Tensors read out of a GGUF and keyed by their Hugging Face names.
 pub struct Quantized {
@@ -70,6 +69,24 @@ impl Quantized {
 
         for (name, shard) in shards.names() {
             let rank = shards.shape(&name).map(|s| s.rank()).unwrap_or(0);
+            // Depthwise convs are 3-D but applied by hand, so keep them dense.
+            if name.ends_with("conv1d.weight") {
+                let t = shards
+                    .read(&name, shard, &cpu)?
+                    .dequantize(&cpu)?
+                    .to_dtype(DType::F32)?;
+                let t = match t.rank() {
+                    3 => {
+                        let (ch, _, k) = t.dims3()?;
+                        t.reshape((ch, k))?.contiguous()?
+                    }
+                    _ => t,
+                };
+                if let Some(hf) = hf_name(&name) {
+                    vectors.insert(hf, t.to_device(dev)?);
+                }
+                continue;
+            }
             if rank >= 3 {
                 // Fused expert stacks: split into per-expert matrices.
                 let qt = shards.read(&name, shard, &cpu)?;
@@ -101,14 +118,6 @@ impl Quantized {
             let qt = shards.read(&name, shard, read_dev)?;
             if name == "token_embd.weight" {
                 embed = Some(qt.dequantize(dev)?);
-                continue;
-            }
-            // The depthwise conv stays a dense tensor (it is applied by hand).
-            if name.ends_with("ssm_conv1d.weight") {
-                vectors.insert(
-                    "linear_attn.conv1d.weight".to_string(),
-                    qt.dequantize(&cpu)?.to_dtype(DType::F32)?.to_device(dev)?,
-                );
                 continue;
             }
             match hf_name(&name) {
@@ -157,6 +166,46 @@ impl Quantized {
     fn vec_opt(&self, name: &str) -> Option<Tensor> {
         self.vectors.get(name).cloned()
     }
+
+    /// Whether a Hugging Face tensor name was mapped from the source GGUF.
+    fn has(&self, hf: &str) -> bool {
+        self.matrices.contains_key(hf) || self.vectors.contains_key(hf)
+    }
+
+    /// Hyper-connection mixer for one layer or for the final mix-down.
+    fn hc(&self, name: &str) -> Result<Hc> {
+        Ok(Hc {
+            norm: self.vec(&format!("{name}.hc_norm.weight"))?,
+            mix_down: self.mat(&format!("{name}.input_mix_weight_down.weight"))?,
+            mix_up: self.mat(&format!("{name}.input_mix_weight_up.weight"))?,
+            inject: self.mat_opt(&format!("{name}.block_inject_weight.weight"))?,
+        })
+    }
+
+    /// GGUF stores the QSA indexer as separate q/k projections; the model wants
+    /// one fused (q rows, then k rows) matrix. Fuse them, or accept a fused one.
+    fn indexer_qk(&self, prefix: &str, dev: &Device) -> Result<W> {
+        if let Some(w) = self.mat_opt(&format!("{prefix}.index_qk_proj.weight"))? {
+            return Ok(w);
+        }
+        let half = |n: &str| -> Result<Tensor> {
+            let full = format!("{prefix}.{n}.weight");
+            let qt = self
+                .matrices
+                .get(&full)
+                .with_context(|| format!("missing quantized tensor {full}"))?;
+            Ok(qt.dequantize(dev)?.to_dtype(DType::F32)?)
+        };
+        Ok(W::Dense(Tensor::cat(
+            &[half("q_proj")?, half("k_proj")?],
+            0,
+        )?))
+    }
+
+    /// PLE block for one layer, using the quantized tables.
+    fn ple(&self, c: &Config, w: &dyn Fn(&str) -> String, pos: usize) -> Result<Ple> {
+        crate::model::load_ple(c, w, &|n| self.mat(n), &|n| self.vec(n), pos)
+    }
 }
 
 impl Model {
@@ -164,6 +213,25 @@ impl Model {
     pub fn load_quantized(&self, src: &Path) -> Result<Weights> {
         let q = Quantized::load(src, &self.dev)?;
         let c = &self.cfg;
+        // Fail closed: a Qwen4-Exp block whose weights did not map must not load
+        // empty, and a block present in the file but absent from config.json
+        // would otherwise be silently skipped.
+        verify_qwen4(c, &|n: &str| q.has(n))?;
+        let present = |needle: &str| {
+            q.matrices
+                .keys()
+                .chain(q.vectors.keys())
+                .any(|k| k.contains(needle))
+        };
+        if (present("hyper_connection") && !c.is_hyper())
+            || (present(".ple.") && c.ple_layer_ids.is_none())
+            || (present(".indexer.") && c.indexer_n_heads.is_none())
+        {
+            bail!(
+                "this GGUF carries Qwen4-Exp blocks (hyper-connections/PLE/QSA) that \
+                 config.json does not declare, so they would load empty"
+            );
+        }
         let prefix = if q
             .matrices
             .contains_key("model.layers.0.self_attn.q_proj.weight")
@@ -270,10 +338,31 @@ impl Model {
                 q_norm: q.vec_opt(&f("self_attn.q_norm.weight")),
                 k_norm: q.vec_opt(&f("self_attn.k_norm.weight")),
                 ffn,
-                hc_attn: None,
-                hc_mlp: None,
-                indexer: None,
-                ple: None,
+                hc_attn: if c.is_hyper() {
+                    Some(q.hc(&f("attn_hyper_connection"))?)
+                } else {
+                    None
+                },
+                hc_mlp: if c.is_hyper() {
+                    Some(q.hc(&f("mlp_hyper_connection"))?)
+                } else {
+                    None
+                },
+                indexer: if c.indexer_n_heads.is_some() && !is_lin {
+                    Some(Indexer {
+                        qk_proj: q.indexer_qk(&f("self_attn.indexer"), &self.dev)?,
+                        q_norm: q.vec(&f("self_attn.indexer.q_layernorm.weight"))?,
+                        k_norm: q.vec(&f("self_attn.indexer.k_layernorm.weight"))?,
+                    })
+                } else {
+                    None
+                },
+                ple: c
+                    .ple_layer_ids
+                    .as_ref()
+                    .and_then(|ids| ids.iter().position(|idx| *idx == i + 1))
+                    .map(|pos| q.ple(c, &f, pos))
+                    .transpose()?,
                 layer_scalar: q.vec_opt(&f("layer_scalar")),
             });
         }
@@ -286,7 +375,11 @@ impl Model {
             embed: q.embed.clone(),
             layers,
             norm: q.vec_opt(&format!("{prefix}.norm.weight")),
-            hc_out: None,
+            hc_out: if c.is_hyper() {
+                Some(q.hc(&format!("{prefix}.hyper_connection_mixer"))?)
+            } else {
+                None
+            },
             lm_head,
         })
     }

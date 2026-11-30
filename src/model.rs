@@ -1059,7 +1059,15 @@ impl Model {
                     .ple_layer_ids
                     .as_ref()
                     .and_then(|ids| ids.iter().position(|idx| *idx == i + 1))
-                    .map(|pos| load_ple(vb, c, &w, pos))
+                    .map(|pos| {
+                        load_ple(
+                            c,
+                            &w,
+                            &|n| Ok(W::Dense(any_linear(vb, n)?)),
+                            &|n| any_linear(vb, n),
+                            pos,
+                        )
+                    })
                     .transpose()?,
                 // only full-attention layers carry the indexer
                 indexer: if c.indexer_n_heads.is_some() && !linear_layer {
@@ -2003,13 +2011,14 @@ impl Model {
     }
 }
 
-/// Dense or MoE feed-forward weights for one layer.
-#[allow(clippy::type_complexity)]
 /// Load the hashed n-gram embedding table and projections for one PLE layer.
-fn load_ple(
-    vb: &VarBuilder,
+/// `mat` yields matrix weights (dense or quantized) and `tensor` yields the
+/// table, norms and conv, so the dense and quantized loaders share this logic.
+pub(crate) fn load_ple(
     c: &Config,
     w: &dyn Fn(&str) -> String,
+    mat: &dyn Fn(&str) -> Result<W>,
+    tensor: &dyn Fn(&str) -> Result<Tensor>,
     ple_index: usize,
 ) -> Result<Ple> {
     let n = c.ngram_size();
@@ -2039,18 +2048,16 @@ fn load_ple(
     let ple_dim = c.ple_embed_dim.context("PLE layer without ple_embed_dim")?;
     let head_dim = ple_dim / nheads;
     Ok(Ple {
-        embedding: linear(
-            vb,
-            &w("ple.ple_embedding.ngram_embedding.weight"),
-            (padded as usize, head_dim),
-        )?,
-        key_proj: W::Dense(any_linear(vb, &w("ple.key_proj.weight"))?),
-        value_proj: W::Dense(any_linear(vb, &w("ple.value_proj.weight"))?),
-        norm_key: any_linear(vb, &w("ple.norm_key.weight"))?,
-        norm_query: any_linear(vb, &w("ple.norm_query.weight"))?,
-        norm_conv: any_linear(vb, &w("ple.norm_conv.weight"))?,
+        // Reshape also validates that the table has the size the config implies.
+        embedding: tensor(&w("ple.ple_embedding.ngram_embedding.weight"))?
+            .reshape((padded as usize, head_dim))?,
+        key_proj: mat(&w("ple.key_proj.weight"))?,
+        value_proj: mat(&w("ple.value_proj.weight"))?,
+        norm_key: tensor(&w("ple.norm_key.weight"))?,
+        norm_query: tensor(&w("ple.norm_query.weight"))?,
+        norm_conv: tensor(&w("ple.norm_conv.weight"))?,
         conv: {
-            let t = any_linear(vb, &w("ple.conv1d.weight"))?;
+            let t = tensor(&w("ple.conv1d.weight"))?;
             let (ch, _, k) = t.dims3()?;
             t.reshape((ch, k))?.contiguous()?
         },
