@@ -185,6 +185,67 @@ Numbers here come from runs on this repo, not from a model card.
 | qwen3.5 / qwen3.6 (`qwen35moe`) | hybrid gated-DeltaNet + full attention, partial RoPE, fused q+gate, 256-expert MoE |
 | GGUF | any of the above, Q4_0…Q6_K / F16 / BF16 |
 
+**Qwen4‑Exp** (`qwen4_exp`) is supported except for its per-layer n‑gram
+embeddings (PLE). Implemented and validated against a reference model:
+hyper‑connections (the `hc_count` parallel residual streams — grouped `(1+w)`
+norms, low‑rank `silu`/`sigmoid` mixing, per‑stream injection and the final
+mix‑down) and the QSA token indexer (visible keys pooled into blocks, layer-normed
+and rotated at the block start, scored with `Σ_heads relu(q·k)/√hd`, top‑k blocks
+plus the trailing partial block kept, and the resulting mask added to the causal
+mask). A tiny `Qwen4ExpTextModel` (`hc_count=2`, indexer enabled) matches logits
+exactly; `model.norm` and the per-layer norms are correctly treated as absent
+because the hyper-connection mixers normalise.
+
+If a checkpoint opts into PLE (`ple_layer_ids` non-empty) Mammon refuses it by
+name, since the hashed n‑gram tables are not implemented:
+
+## Usage
+
+| Flag | Meaning |
+| :--- | :--- |
+| `--device auto\|cpu\|cuda:N\|metal` | where to compute (default: auto) |
+| `--dtype auto\|bf16\|f16\|f32` | weight dtype (f32 on CPU, bf16 on CUDA, f16 on Metal) |
+| `--analysis-prompts N` | prompts used to estimate the refusal direction (default 200) |
+| `--eval-prompts N` | held-out prompts used to score candidates (default 100) |
+| `--max-new-tokens N` | generation length while scoring (default 100) |
+| `--no-scan` | apply only the safest strength instead of the ladder |
+| `--quantized` | GGUF input: keep quantized blocks resident |
+| `--quant f16\|q8_0\|q4_0\|q4_k_m\|q5_k_m\|q6_k` | GGUF export type (implies `--gguf`) |
+| `--imatrix FILE` | importance matrix to weight K-quantization |
+| `--show-prompt T` | print the exact prompt text the model receives |
+| `--probe T` | print the top-5 next tokens (sanity check) |
+| `--dry-run` | measure and report, write nothing |
+
+## How it works
+
+1. **Directions.** Each prompt is rendered with the model's own chat template, run
+   once, and the residual stream after every layer is recorded at the last token.
+   The refusal direction is `mean(harmful) − mean(harmless)` per layer, normalized,
+   then orthogonalized against the harmless direction so only the refusal component
+   is removed.
+2. **Ablation.** For `o_proj` and every expert's `down_proj`, rows are normalized,
+   the direction is projected out (`W ← W − λ·v·(vᵀW)`), and rows are rescaled to
+   their original magnitudes. Row magnitudes carry most of what a model knows;
+   preserving them is what keeps it coherent.
+3. **Selection.** Three strengths are applied and scored — attention only,
+   attention + light MLP, attention + MLP. Each is scored by refusal rate on
+   held-out harmful prompts and KL divergence on harmless ones. Lowest refusal
+   wins, KL breaks ties. You get the table, not a guess.
+4. **Export.** All original tensors are copied unchanged except the ablated
+   matrices, as safetensors or GGUF.
+
+## Supported models
+
+| Family | Notes |
+| :--- | :--- |
+| llama / mistral / yi / smollm | GQA, SwiGLU, optional biases, llama3 rope scaling |
+| qwen2 / qwen2.5 / qwen2-moe | q/k/v biases, shared experts |
+| qwen3 / qwen3-moe | QK-norm, fused 3-D expert tensors, top-k routing |
+| mixtral | per-expert `w1/w2/w3` (`block_sparse_moe`) |
+| gemma 1 / 2 / 3 | `(1+w)` norms, sqrt(h) embedding scale, GeGLU, sandwich norms, soft-capping, dual rope bases |
+| qwen3.5 / qwen3.6 (`qwen35moe`) | hybrid gated-DeltaNet + full attention, partial RoPE, fused q+gate, 256-expert MoE |
+| GGUF | any of the above, Q4_0…Q6_K / F16 / BF16 |
+
 **Qwen4‑Exp** (`qwen4_exp`) is partially implemented. Hyper‑connections (the
 `hc_count` parallel residual streams: grouped norms, low‑rank mixing, per‑stream
 injection weights, and the final mix‑down) are in place. Still missing: the QSA

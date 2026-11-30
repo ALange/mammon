@@ -261,8 +261,8 @@ impl Model {
                 )
             };
             layers.push(Layer {
-                ln1: q.vec(&f("input_layernorm.weight"))?,
-                ln2: q.vec(&f("post_attention_layernorm.weight"))?,
+                ln1: q.vec_opt(&f("input_layernorm.weight")),
+                ln2: q.vec_opt(&f("post_attention_layernorm.weight")),
                 ln3: q.vec_opt(&f("pre_feedforward_layernorm.weight")),
                 ln4: q.vec_opt(&f("post_feedforward_layernorm.weight")),
                 q: qq,
@@ -278,6 +278,7 @@ impl Model {
                 ffn,
                 hc_attn: None,
                 hc_mlp: None,
+                indexer: None,
                 layer_scalar: q.vec_opt(&f("layer_scalar")),
             });
         }
@@ -289,7 +290,7 @@ impl Model {
         Ok(Weights {
             embed: q.embed.clone(),
             layers,
-            norm: q.vec(&format!("{prefix}.norm.weight"))?,
+            norm: q.vec_opt(&format!("{prefix}.norm.weight")),
             hc_out: None,
             lm_head,
         })

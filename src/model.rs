@@ -104,11 +104,21 @@ pub struct Config {
     #[serde(default)]
     pub ple_layer_ids: Option<Vec<usize>>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub ple_embed_dim: Option<usize>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub ngram_size: Option<usize>,
     #[serde(default)]
     pub indexer_n_heads: Option<usize>,
+    #[serde(default)]
+    pub indexer_kv_heads: Option<usize>,
+    #[serde(default)]
+    pub indexer_head_dim: Option<usize>,
+    #[serde(default)]
+    pub indexer_budget: Option<usize>,
+    #[serde(default)]
+    pub indexer_compress_ratio: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -142,7 +152,7 @@ impl Config {
                 || self
                     .model_type
                     .as_deref()
-                    .is_some_and(|m| m.starts_with("qwen3_5"))
+                    .is_some_and(|m| m.starts_with("qwen3_5") || m.starts_with("qwen4"))
         })
     }
     /// True for a gated-DeltaNet (linear attention) block.
@@ -353,14 +363,37 @@ pub struct Hc {
     pub inject: Option<W>,
 }
 
+impl Indexer {
+    /// Indexer query norm: `(1 + w)` RMSNorm over the head dim.
+    fn q_norm_applied(&self, qk: &Tensor, ni: usize, hd: usize, eps: f32) -> Result<Tensor> {
+        let (b, t) = (qk.dim(0)?, qk.dim(1)?);
+        let q = qk.narrow(D::Minus1, 0, ni * hd)?.reshape((b, t, ni, hd))?;
+        let mean = q.sqr()?.mean_keepdim(D::Minus1)?;
+        let normed = q.broadcast_div(&(mean + eps as f64)?.sqrt()?)?;
+        let scaled = normed.broadcast_mul(&self.q_norm.affine(1.0, 1.0)?)?;
+        Ok(scaled.reshape((b, t, ni * hd))?.contiguous()?)
+    }
+}
+
+/// QSA token indexer (Qwen4-Exp): picks which past tokens a query may attend to.
+#[derive(Clone)]
+pub struct Indexer {
+    pub qk_proj: W,
+    /// `(1 + w)` norms over the indexer head dim
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
+}
+
 #[derive(Clone)]
 pub struct Layer {
-    pub ln1: Tensor,
-    pub ln2: Tensor,
+    /// Absent on Qwen4-Exp, where the hyper-connection mixer normalises.
+    pub ln1: Option<Tensor>,
+    pub ln2: Option<Tensor>,
     pub ln3: Option<Tensor>,
     pub ln4: Option<Tensor>,
     pub hc_attn: Option<Hc>,
     pub hc_mlp: Option<Hc>,
+    pub indexer: Option<Indexer>,
     /// Present on full-attention layers only (linear layers use `lin`).
     pub q: Option<W>,
     pub k: Option<W>,
@@ -397,7 +430,8 @@ pub struct Ffn {
 pub struct Weights {
     pub embed: Tensor,
     pub layers: Vec<Layer>,
-    pub norm: Tensor,
+    /// Final norm; absent when a hyper-connection mix-down replaces it.
+    pub norm: Option<Tensor>,
     /// Final hyper-connection mix-down (Qwen4-Exp); replaces `norm` when present.
     pub hc_out: Option<Hc>,
     /// `None` when tied to the embedding matrix.
@@ -600,6 +634,25 @@ fn inject_streams(out: &Tensor, inj: &Tensor, hc: usize, hidden: usize) -> Resul
         .reshape((b, t, hc * hidden))?)
 }
 
+/// Rotary applied to a single head vector (HF rotate_half convention).
+fn rope_host(v: &[f32], cos: &[f32], sin: &[f32], rd: usize) -> Vec<f32> {
+    let half = rd / 2;
+    let mut out = v.to_vec();
+    for i in 0..half {
+        let (x1, x2) = (v[i], v[i + half]);
+        out[i] = x1 * cos[i] - x2 * sin[i];
+        out[i + half] = x2 * cos[i] + x1 * sin[i];
+    }
+    out
+}
+
+/// RMSNorm over `hd` with a `(1 + w)` scale, on the host.
+fn rms_host(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (mean + eps).sqrt();
+    x.iter().zip(w).map(|(v, w)| v * inv * (1.0 + w)).collect()
+}
+
 fn last_row(x: &Tensor) -> Result<Tensor> {
     let t = x.dim(1)?;
     Ok(x.narrow(1, t - 1, 1)?.squeeze(1)?.contiguous()?)
@@ -694,7 +747,9 @@ fn rope_table(inv: &[f64], max_seq: usize, dev: &Device, dtype: DType) -> Result
 /// Dense checkpoints use `model.layers.*`; multimodal wrappers (Gemma 3) use
 /// `model.language_model.layers.*`.
 pub fn layer_prefix(vb: &VarBuilder) -> &'static str {
-    if vb.contains_tensor("model.layers.0.input_layernorm.weight") {
+    // Detect on the embedding: every stack has one, while per-layer norms vary by
+    // architecture (Qwen4-Exp normalises inside the hyper-connection mixer).
+    if vb.contains_tensor("model.embed_tokens.weight") {
         "model"
     } else {
         "model.language_model"
@@ -873,8 +928,8 @@ impl Model {
                 )
             };
             layers.push(Layer {
-                ln1: linear(vb, &w("input_layernorm.weight"), (h,))?,
-                ln2: linear(vb, &w("post_attention_layernorm.weight"), (h,))?,
+                ln1: optional(vb, &w("input_layernorm.weight"), h)?,
+                ln2: optional(vb, &w("post_attention_layernorm.weight"), h)?,
                 ln3: optional(vb, &w("pre_feedforward_layernorm.weight"), h)?,
                 ln4: optional(vb, &w("post_feedforward_layernorm.weight"), h)?,
                 q,
@@ -897,11 +952,24 @@ impl Model {
                 } else {
                     None
                 },
+                // only full-attention layers carry the indexer
+                indexer: if c.indexer_n_heads.is_some() && !linear_layer {
+                    Some(Indexer {
+                        qk_proj: W::Dense(any_linear(
+                            vb,
+                            &w("self_attn.indexer.index_qk_proj.weight"),
+                        )?),
+                        q_norm: any_linear(vb, &w("self_attn.indexer.q_layernorm.weight"))?,
+                        k_norm: any_linear(vb, &w("self_attn.indexer.k_layernorm.weight"))?,
+                    })
+                } else {
+                    None
+                },
                 layer_scalar: optional(vb, &w("layer_scalar"), 1)?,
                 lin,
             });
         }
-        let norm = linear(vb, &format!("{prefix}.norm.weight"), (h,))?;
+        let norm = optional(vb, &format!("{prefix}.norm.weight"), h)?;
         let lm_head = if vb.contains_tensor("lm_head.weight") {
             Some(W::Dense(linear(vb, "lm_head.weight", (vocab, h))?))
         } else {
@@ -1009,7 +1077,12 @@ impl Model {
                 (true, Some(hc)) => self.hc_apply(hc, &x)?,
                 _ => (x.clone(), None),
             };
-            let h = self.norm(&block_in, &l.ln1)?;
+            let h = match (&l.ln1, inj.is_some()) {
+                // Qwen4: the hyper-connection mixer hands over a normalised input.
+                (_, true) => block_in.clone(),
+                (Some(w), false) => self.norm(&block_in, w)?,
+                (None, false) => block_in.clone(),
+            };
 
             let mixer = match &l.lin {
                 Some(lin) => {
@@ -1038,11 +1111,12 @@ impl Model {
             let pre = if l.ln3.is_some() {
                 l.ln3.as_ref()
             } else {
-                Some(&l.ln2)
+                l.ln2.as_ref()
             };
-            let h2 = match pre {
-                Some(p) => self.norm(&block_in, p)?,
-                None => block_in.clone(),
+            let h2 = match (pre, inj.is_some()) {
+                (_, true) => block_in.clone(),
+                (Some(p), false) => self.norm(&block_in, p)?,
+                (None, false) => block_in.clone(),
             };
             let mut ff = self.ffn(l, &h2, act)?;
             if let (true, Some(post)) = (l.ln3.is_some(), &l.ln4) {
@@ -1072,7 +1146,10 @@ impl Model {
                 let (mixed, _) = self.hc_apply(hc, &x)?;
                 last_row(&mixed)?
             }
-            _ => self.norm(&last_row(&x)?, &w.norm)?,
+            _ => match &w.norm {
+                Some(n) => self.norm(&last_row(&x)?, n)?,
+                None => last_row(&x)?,
+            },
         };
         let logits = match &w.lm_head {
             Some(head) => head.mm(&hf_out)?,
@@ -1148,6 +1225,119 @@ impl Model {
         }
     }
 
+    /// QSA: additive mask (0 selected, -inf otherwise) for the token budget.
+    ///
+    /// Computed on the host: the selection is a per-query top-k over pooled key
+    /// blocks, which is exact this way and cheap at prompt lengths.
+    fn qsa_mask(
+        &self,
+        ix: &Indexer,
+        h: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: &Option<Tensor>,
+        b: usize,
+        t: usize,
+    ) -> Result<Tensor> {
+        let cfg = &self.cfg;
+        let ni = cfg.indexer_n_heads.unwrap_or(1);
+        let hd = cfg.indexer_head_dim.unwrap_or(cfg.rotary_dim());
+        let rd = cfg.rotary_dim();
+        if hd != rd {
+            bail!("indexer head dim {hd} must equal the rotary dim {rd}");
+        }
+        if cfg.indexer_kv_heads.unwrap_or(1) != 1 {
+            bail!("only single-key-head QSA indexers are implemented");
+        }
+        let cr = cfg.indexer_compress_ratio.unwrap_or(1).max(1);
+        let block_topk = cfg.indexer_budget.unwrap_or(0) / cr;
+        let dev = h.device();
+        let cpu = Device::Cpu;
+
+        let qk = ix.qk_proj.mm(h)?;
+        let q = ix.q_norm_applied(&qk, ni, hd, self.cfg.eps())?;
+        let q_host = q.to_dtype(DType::F32)?.to_device(&cpu)?.to_vec3::<f32>()?;
+        let keys = qk.narrow(D::Minus1, ni * hd, hd)?;
+        let keys_host = keys
+            .to_dtype(DType::F32)?
+            .to_device(&cpu)?
+            .to_vec3::<f32>()?;
+        let cos_host = cos
+            .to_dtype(DType::F32)?
+            .to_device(&cpu)?
+            .to_vec2::<f32>()?;
+        let sin_host = sin
+            .to_dtype(DType::F32)?
+            .to_device(&cpu)?
+            .to_vec2::<f32>()?;
+        let kw = ix
+            .k_norm
+            .to_dtype(DType::F32)?
+            .to_device(&cpu)?
+            .to_vec1::<f32>()?;
+        let kv_len = keys_host[0].len();
+        let visible = match mask {
+            Some(m) => Some(
+                m.squeeze(1)?
+                    .to_dtype(DType::F32)?
+                    .to_device(&cpu)?
+                    .to_vec3::<f32>()?,
+            ),
+            None => None,
+        };
+
+        let neg = f32::NEG_INFINITY;
+        let mut out = vec![neg; b * t * kv_len];
+        let scale = (hd as f32).sqrt();
+        for bi in 0..b {
+            for qi in 0..t {
+                // positions this query may attend to under the causal/pad mask
+                let vis: Vec<usize> = match &visible {
+                    Some(v) => (0..kv_len).filter(|k| v[bi][qi][*k] == 0.0).collect(),
+                    None => (0..=qi).collect(),
+                };
+                let full = vis.len() / cr;
+                let mut selected: Vec<usize> = Vec::new();
+                if full > 0 && block_topk > 0 {
+                    let mut scores: Vec<(f32, usize)> = Vec::with_capacity(full);
+                    for blk in 0..full {
+                        let idx = &vis[blk * cr..(blk + 1) * cr];
+                        // pooled raw keys, then k-norm and rope at the block start
+                        let mut pooled = vec![0f32; hd];
+                        for i in idx {
+                            for (d, p) in pooled.iter_mut().enumerate() {
+                                *p += keys_host[bi][*i][d] / cr as f32;
+                            }
+                        }
+                        let pooled = rms_host(&pooled, &kw, self.cfg.eps());
+                        let pos = idx[0];
+                        let bkey = rope_host(&pooled, &cos_host[pos], &sin_host[pos], hd);
+                        let mut score = 0f32;
+                        for head in 0..ni {
+                            let qh = &q_host[bi][qi][head * hd..(head + 1) * hd];
+                            let qr = rope_host(qh, &cos_host[qi], &sin_host[qi], hd);
+                            let dot: f32 = qr.iter().zip(&bkey).map(|(a, b2)| a * b2).sum();
+                            score += dot.max(0.0);
+                        }
+                        scores.push((score / scale, blk));
+                    }
+                    // top-k blocks by score
+                    scores
+                        .sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    for (_, blk) in scores.iter().take(block_topk.min(full)) {
+                        selected.extend_from_slice(&vis[blk * cr..(blk + 1) * cr]);
+                    }
+                }
+                // trailing tokens that do not fill a complete block are always kept
+                selected.extend_from_slice(&vis[full * cr..]);
+                for k in selected {
+                    out[bi * t * kv_len + qi * kv_len + k] = 0.0;
+                }
+            }
+        }
+        Ok(Tensor::from_vec(out, (b, 1, t, kv_len), dev)?.to_dtype(h.dtype())?)
+    }
+
     fn full_attention(
         &self,
         l: &Layer,
@@ -1216,8 +1406,18 @@ impl Model {
         if let Some(cap) = cfg.attn_logit_softcapping {
             scores = scores.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?;
         }
-        let scores = match mask {
-            Some(m) => scores.broadcast_add(m)?,
+        let sel = match &l.indexer {
+            Some(ix) => Some(self.qsa_mask(ix, h, cos, sin, mask, b, t)?),
+            None => None,
+        };
+        let combined = match (mask, &sel) {
+            (Some(m), Some(s)) => Some((m + s)?),
+            (Some(m), None) => Some(m.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        };
+        let scores = match combined {
+            Some(m) => scores.broadcast_add(&m)?,
             None => scores,
         };
         let probs = ops::softmax_last_dim(&scores)?;
@@ -1230,8 +1430,8 @@ impl Model {
             ctx = ctx.broadcast_mul(&ops::sigmoid(&g)?)?;
         }
         let mut attn = mat(&ctx, l.o.as_ref().context("missing o_proj")?, None)?;
-        if l.ln3.is_some() {
-            attn = self.norm(&attn, &l.ln2)?;
+        if let (true, Some(post)) = (l.ln3.is_some(), &l.ln2) {
+            attn = self.norm(&attn, post)?;
         }
         new.k.push(k_all);
         new.v.push(v_all);

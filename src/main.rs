@@ -331,12 +331,15 @@ fn logprobs(
 fn unsupported_features(cfg: &model::Config) -> Vec<String> {
     let mut out = Vec::new();
     // hyper-connections are implemented; PLE and QSA are not.
-    if cfg.ple_layer_ids.is_some() || cfg.ple_embed_dim.is_some() || cfg.ngram_size.is_some() {
+    // PLE is only active when specific layers opt in; its sizes have defaults.
+    if cfg
+        .ple_layer_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+    {
         out.push("per-layer n-gram embeddings (PLE)".to_string());
     }
-    if cfg.indexer_n_heads.is_some() {
-        out.push("QSA token-indexer attention".to_string());
-    }
+    // QSA token-indexer is implemented; PLE n-gram embeddings are not.
     out
 }
 
