@@ -222,6 +222,70 @@ fn cache_dir(path: &Path) -> Result<PathBuf> {
 }
 
 /// GGUF tensor name -> Hugging Face name. `None` for tensors Mammon does not use.
+
+/// Qwen4-Exp-only blocks. Upstream GGUF converters do not publish a fixed naming
+/// scheme for these yet, so match on recognisable roles instead of exact strings
+/// and let `verify_qwen4` fail closed if something is missing.
+fn qwen4_name(layer: &str, tail: &str) -> Option<String> {
+    let lower = tail.to_ascii_lowercase();
+    let base = format!("model.layers.{layer}");
+    // hyper-connections: two per layer (attention half, mlp half) ...
+    if lower.contains("hc") || lower.contains("hyper") {
+        let which = if lower.contains("mlp") || lower.contains("ffn") {
+            "mlp_hyper_connection"
+        } else {
+            "attn_hyper_connection"
+        };
+        let role = if lower.contains("norm") {
+            "hc_norm.weight"
+        } else if lower.contains("down") || lower.contains("mix_down") {
+            "input_mix_weight_down.weight"
+        } else if lower.contains("up") || lower.contains("mix_up") {
+            "input_mix_weight_up.weight"
+        } else if lower.contains("inject") {
+            "block_inject_weight.weight"
+        } else {
+            return None;
+        };
+        return Some(format!("{base}.{which}.{role}"));
+    }
+    // PLE: hashed n-gram table, projections, norms and the dilated conv.
+    if lower.contains("ple") || lower.contains("ngram") {
+        let role = if lower.contains("embedding") && lower.contains("ngram") {
+            "ple.ple_embedding.ngram_embedding.weight"
+        } else if lower.contains("key") && lower.contains("proj") {
+            "ple.key_proj.weight"
+        } else if lower.contains("value") && lower.contains("proj") {
+            "ple.value_proj.weight"
+        } else if lower.contains("norm") && lower.contains("key") {
+            "ple.norm_key.weight"
+        } else if lower.contains("norm") && lower.contains("quer") {
+            "ple.norm_query.weight"
+        } else if lower.contains("norm") && lower.contains("conv") {
+            "ple.norm_conv.weight"
+        } else if lower.contains("conv") {
+            "ple.conv1d.weight"
+        } else {
+            return None;
+        };
+        return Some(format!("{base}.{role}"));
+    }
+    // QSA token indexer.
+    if lower.contains("qsa") || lower.contains("index") {
+        let role = if lower.contains("qk") || lower.contains("proj") {
+            "self_attn.indexer.index_qk_proj.weight"
+        } else if lower.contains("k") && lower.contains("norm") {
+            "self_attn.indexer.k_layernorm.weight"
+        } else if lower.contains("norm") {
+            "self_attn.indexer.q_layernorm.weight"
+        } else {
+            return None;
+        };
+        return Some(format!("{base}.{role}"));
+    }
+    None
+}
+
 pub(crate) fn hf_name(name: &str) -> Option<String> {
     if name == "token_embd.weight" {
         return Some("model.embed_tokens.weight".into());
@@ -270,7 +334,7 @@ pub(crate) fn hf_name(name: &str) -> Option<String> {
         "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
         "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight",
         "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
-        _ => return None,
+        other => return qwen4_name(layer, other),
     };
     Some(format!("{base}.{mapped}"))
 }
@@ -300,6 +364,66 @@ pub fn convert(path: &Path, tokenizer: Option<&Path>) -> Result<PathBuf> {
 /// model can be run with its quantized blocks kept resident.
 pub fn prepare_quantized(path: &Path, tokenizer: Option<&Path>) -> Result<PathBuf> {
     convert_impl(path, tokenizer, false)
+}
+
+/// Fail closed: if the config declares Qwen4-Exp blocks (hyper-connections, PLE,
+/// QSA), every layer that needs them must have its weights. Upstream GGUF naming
+/// for these is not settled, so an unmapped tensor must stop the load rather than
+/// leave a block silently empty.
+pub(crate) fn verify_qwen4(cfg: &crate::model::Config, has: &dyn Fn(&str) -> bool) -> Result<()> {
+    use anyhow::bail;
+    let mut missing: Vec<String> = Vec::new();
+    let layers = cfg.num_hidden_layers;
+    if cfg.hc_count() > 1 {
+        for i in 0..layers {
+            for which in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                let n = format!("model.layers.{i}.{which}.hc_norm.weight");
+                if !has(&n) {
+                    missing.push(n);
+                }
+            }
+        }
+        let n = "model.hyper_connection_mixer.hc_norm.weight".to_string();
+        if !has(&n) {
+            missing.push(n);
+        }
+    }
+    if let Some(ids) = cfg.ple_layer_ids.as_ref().filter(|ids| !ids.is_empty()) {
+        for idx in ids {
+            let i = idx.saturating_sub(1);
+            if i >= layers {
+                continue;
+            }
+            let n = format!("model.layers.{i}.ple.key_proj.weight");
+            if !has(&n) {
+                missing.push(n);
+            }
+        }
+    }
+    if cfg.indexer_n_heads.is_some() {
+        for i in 0..layers {
+            if cfg.is_linear_layer(i) {
+                continue;
+            }
+            let n = format!("model.layers.{i}.self_attn.indexer.index_qk_proj.weight");
+            if !has(&n) {
+                missing.push(n);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let shown: Vec<&str> = missing.iter().take(6).map(|s| s.as_str()).collect();
+        bail!(
+            "this Qwen4-Exp GGUF uses tensor names Mammon does not recognise ({} of {} \
+             expected blocks). Examples: {}.\n\
+             The config declares hyper-connections/PLE/QSA, so loading without them would \
+             produce a wrong model. Please report these names.",
+            missing.len(),
+            layers,
+            shown.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> Result<PathBuf> {
@@ -390,6 +514,22 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
                     None => eprintln!("  skipping unhandled tensor {other}"),
                 },
             }
+        }
+    }
+
+    // Fail closed if the config declares blocks whose weights did not map.
+    {
+        let mapped = out.clone();
+        let cfg_value = serde_json::json!({
+            "hidden_size": scalar(meta, &format!("{arch}.embedding_length")).unwrap_or(0.0) as usize,
+            "num_hidden_layers": scalar(meta, &format!("{arch}.block_count")).unwrap_or(0.0) as usize,
+            "num_attention_heads": scalar(meta, &format!("{arch}.attention.head_count")).unwrap_or(1.0) as usize,
+            "intermediate_size": scalar(meta, &format!("{arch}.feed_forward_length")).unwrap_or(1.0) as usize,
+            "hc_count": scalar(meta, &format!("{arch}.hc_count")),
+            "indexer_n_heads": scalar(meta, &format!("{arch}.indexer_n_heads")),
+        });
+        if let Ok(cfg) = serde_json::from_value::<crate::model::Config>(cfg_value) {
+            verify_qwen4(&cfg, &|n: &str| mapped.contains_key(n))?;
         }
     }
 
