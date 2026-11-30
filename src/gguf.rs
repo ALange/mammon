@@ -222,7 +222,6 @@ fn cache_dir(path: &Path) -> Result<PathBuf> {
 }
 
 /// GGUF tensor name -> Hugging Face name. `None` for tensors Mammon does not use.
-
 /// Qwen4-Exp-only blocks. Upstream GGUF converters do not publish a fixed naming
 /// scheme for these yet, so match on recognisable roles instead of exact strings
 /// and let `verify_qwen4` fail closed if something is missing.

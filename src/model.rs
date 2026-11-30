@@ -1450,10 +1450,21 @@ impl Model {
             }
         }
         let idx = Tensor::from_vec(flat_ids, (b * t * nheads,), x.device())?;
-        let emb = ple
-            .embedding
-            .index_select(&idx, 0)?
-            .reshape((b, t, nheads * head_dim))?;
+        let ple_dim = cfg.ple_embed_dim.unwrap_or(nheads * head_dim);
+        let emb = if head_dim == ple_dim {
+            // GGUF layout: one fused table whose rows are already ple_embed_dim wide;
+            // the per-head hits are summed (llama.cpp's build_ple feeds ple_key/
+            // ple_value directly, so the n-gram embedding has that width).
+            ple.embedding
+                .index_select(&idx, 0)?
+                .reshape((b, t, nheads, ple_dim))?
+                .sum(2)?
+        } else {
+            // Hugging Face layout: one row per (head, word) of head_dim each.
+            ple.embedding
+                .index_select(&idx, 0)?
+                .reshape((b, t, nheads * head_dim))?
+        };
 
         let key = self.norm_grouped(&ple.key_proj.mm(&emb)?, &ple.norm_key, hid)?;
         let value = ple.value_proj.mm(&emb)?;
