@@ -199,6 +199,12 @@ Validated against a reference model: a tiny `Qwen4ExpTextModel` with
 (`82965 / 63773 / 374`). `model.norm` and the per‑layer norms are correctly treated
 as absent — Qwen4‑Exp normalises inside the hyper‑connection mixers.
 
+**Split GGUFs.** A sharded checkpoint (`model-00001-of-00003.gguf`, …) is read as
+one model: point Mammon at any one shard and it finds the rest next to it by name,
+uses the shard carrying the authoritative metadata, and resolves each tensor to the
+file that holds it. Each shard keeps its own header and data offset. Combine with
+`--quantized` to run the model without materialising the dequantised weights.
+
 ## Platform notes
 
 ```sh
