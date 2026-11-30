@@ -347,6 +347,9 @@ fn hf_arch(arch: &str) -> (&'static str, &'static str) {
         "gemma" => ("GemmaForCausalLM", "gemma"),
         "gemma2" => ("Gemma2ForCausalLM", "gemma2"),
         "gemma3" => ("Gemma3ForCausalLM", "gemma3_text"),
+        // Dense and MoE variants of the Qwen 3.5/3.6/3.8 hybrid stack share the
+        // converter's "qwen35" family; the MoE one carries experts.
+        "qwen35" => ("Qwen3_5ForCausalLM", "qwen3_5"),
         "qwen35moe" => ("Qwen3_5MoeForCausalLM", "qwen3_5_moe"),
         "mistral" => ("MistralForCausalLM", "mistral"),
         "mixtral" => ("MixtralForCausalLM", "mixtral"),
