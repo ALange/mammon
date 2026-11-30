@@ -222,6 +222,116 @@ fn cache_dir(path: &Path) -> Result<PathBuf> {
 }
 
 /// GGUF tensor name -> Hugging Face name. `None` for tensors Mammon does not use.
+
+/// A GGUF file, or the set of shards a split checkpoint is distributed across.
+///
+/// llama.cpp writes `name-00001-of-00003.gguf`, ... where **each shard has its own
+/// header**: its own tensor list and its own data offset. Metadata is usually
+/// repeated, but only the shard that carries it is authoritative.
+pub(crate) struct Shards {
+    pub files: Vec<std::fs::File>,
+    pub contents: Vec<Content>,
+    /// Index of the shard holding the authoritative metadata.
+    meta_index: usize,
+}
+
+/// Expand `...-00002-of-00003.gguf` to every sibling shard, in order.
+fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    // match "<prefix>-NNNNN-of-MMMMM.gguf"
+    let Some(idx) = name.rfind("-of-") else {
+        return Ok(vec![path.to_path_buf()]);
+    };
+    let prefix = match name[..idx].rfind('-') {
+        Some(p) => &name[..p],
+        None => return Ok(vec![path.to_path_buf()]),
+    };
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(prefix) && n.contains("-of-") && n.ends_with(".gguf")
+            })
+        })
+        .collect();
+    out.sort();
+    if out.is_empty() {
+        bail!("no shards found next to {}", path.display());
+    }
+    Ok(out)
+}
+
+impl Shards {
+    pub fn open(path: &Path) -> Result<Self> {
+        let paths = shard_paths(path)?;
+        if paths.len() > 1 {
+            eprintln!("GGUF: {} shards", paths.len());
+        }
+        let mut files = Vec::with_capacity(paths.len());
+        let mut contents = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let mut f =
+                std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;
+            let c = Content::read(&mut f).with_context(|| format!("parsing {}", p.display()))?;
+            files.push(f);
+            contents.push(c);
+        }
+        let meta_index = (0..contents.len())
+            .max_by_key(|i| contents[*i].metadata.len())
+            .unwrap_or(0);
+        Ok(Self {
+            files,
+            contents,
+            meta_index,
+        })
+    }
+
+    /// Metadata of the shard that actually carries it.
+    pub fn meta(&self) -> &HashMap<String, Value> {
+        &self.contents[self.meta_index].metadata
+    }
+
+    pub fn tensor_count(&self) -> usize {
+        self.contents.iter().map(|c| c.tensor_infos.len()).sum()
+    }
+
+    /// All tensors across shards, sorted by name.
+    pub fn names(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::with_capacity(self.tensor_count());
+        for (i, c) in self.contents.iter().enumerate() {
+            for name in c.tensor_infos.keys() {
+                out.push((name.clone(), i));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Read one tensor from the shard that holds it.
+    pub fn read(
+        &mut self,
+        name: &str,
+        shard: usize,
+        dev: &Device,
+    ) -> Result<candle_core::quantized::QTensor> {
+        let info = self.contents[shard]
+            .tensor_infos
+            .get(name)
+            .with_context(|| format!("tensor {name}"))?;
+        let offset = self.contents[shard].tensor_data_offset;
+        info.read(&mut self.files[shard], offset, dev)
+            .with_context(|| format!("reading {name}"))
+    }
+
+    /// Shape of a tensor without reading it.
+    pub fn shape(&self, name: &str) -> Option<&candle_core::Shape> {
+        self.contents
+            .iter()
+            .find_map(|c| c.tensor_infos.get(name).map(|i| &i.shape))
+    }
+}
+
 /// Qwen4-Exp-only blocks. Upstream GGUF converters do not publish a fixed naming
 /// scheme for these yet, so match on recognisable roles instead of exact strings
 /// and let `verify_qwen4` fail closed if something is missing.
@@ -466,26 +576,20 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
     }
     fs::create_dir_all(&dir)?;
 
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let content =
-        Content::read(&mut file).with_context(|| format!("parsing {}", path.display()))?;
-    let meta = &content.metadata;
+    let mut shards = Shards::open(path)?;
+    let meta = shards.meta().clone();
+    let meta = &meta;
     let arch = string(meta, "general.architecture").unwrap_or_else(|| "llama".into());
     let (hf_name_arch, model_type) = hf_arch(&arch);
     eprintln!(
         "GGUF: {arch} architecture, {} tensors",
-        content.tensor_infos.len()
+        shards.tensor_count()
     );
 
-    let mut names: Vec<&String> = content.tensor_infos.keys().collect();
-    names.sort();
     let mut out: HashMap<String, Tensor> = HashMap::new();
     if write_weights {
-        for name in names {
-            let info = &content.tensor_infos[name];
-            let quantized = info
-                .read(&mut file, content.tensor_data_offset, &Device::Cpu)
-                .with_context(|| format!("reading tensor {name}"))?;
+        for (name, shard) in shards.names() {
+            let quantized = shards.read(&name, shard, &Device::Cpu)?;
             let t = quantized
                 .dequantize(&Device::Cpu)
                 .with_context(|| format!("dequantizing {name}"))?;
@@ -616,12 +720,11 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
         scalar(meta, &format!("{arch}.expert_used_count")).unwrap_or(2.0) as usize;
     let moe_inter = scalar(meta, &format!("{arch}.expert_feed_forward_length"))
         .unwrap_or(inter as f64) as usize;
-    let vocab = content
-        .tensor_infos
-        .get("token_embd.weight")
-        .map(|i| i.shape.dims().first().copied().unwrap_or(0))
+    let vocab = shards
+        .shape("token_embd.weight")
+        .and_then(|s| s.dims().first().copied())
         .unwrap_or(0);
-    let tied = !content.tensor_infos.contains_key("output.weight");
+    let tied = shards.shape("output.weight").is_none();
 
     let mut cfg = serde_json::json!({
         "architectures": [hf_name_arch],
@@ -638,7 +741,7 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
         "vocab_size": vocab,
         "tie_word_embeddings": tied,
     });
-    let obj = cfg.as_object_mut().unwrap();
+    let obj = cfg.as_object_mut().context("config is not an object")?;
 
     if let Some(kind) = string(meta, &format!("{arch}.rope.scaling.type")) {
         let factor = scalar(meta, &format!("{arch}.rope.scaling.factor")).unwrap_or(1.0);
@@ -809,4 +912,49 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
         candle_core::safetensors::save(&out, weights).context("writing converted weights")?;
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::shard_paths;
+    use std::path::Path;
+
+    #[test]
+    fn finds_all_shards_in_order_and_ignores_other_files() {
+        let dir = std::env::temp_dir().join("mammon-shard-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in [
+            "m-00002-of-00003.gguf",
+            "m-00001-of-00003.gguf",
+            "m-00003-of-00003.gguf",
+        ] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        // unrelated files must not be picked up
+        std::fs::write(dir.join("other-00001-of-00009.gguf"), b"").unwrap();
+        std::fs::write(dir.join("m-tokenizer.json"), b"").unwrap();
+
+        let start = dir.join("m-00002-of-00003.gguf");
+        let found = shard_paths(&start).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "m-00001-of-00003.gguf",
+                "m-00002-of-00003.gguf",
+                "m-00003-of-00003.gguf"
+            ]
+        );
+    }
+
+    #[test]
+    fn single_file_is_its_own_set() {
+        let p = Path::new("/tmp/qwen05-q4km.gguf");
+        let found = shard_paths(p).unwrap();
+        assert_eq!(found, vec![p.to_path_buf()]);
+    }
 }

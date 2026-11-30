@@ -6,8 +6,8 @@
 //! ablation dequantizes only the individual matrices it rewrites before
 //! re-quantizing them on the target device.
 
+use crate::gguf::Shards;
 use anyhow::{bail, Context, Result};
-use candle_core::quantized::gguf_file::Content;
 use candle_core::quantized::{GgmlDType, QStorage, QTensor};
 use candle_core::{DType, Device, Tensor};
 use std::borrow::Cow;
@@ -61,22 +61,18 @@ fn split_experts(
 
 impl Quantized {
     pub fn load(path: &Path, dev: &Device) -> Result<Self> {
-        let mut file = std::fs::File::open(path)?;
-        let content = Content::read(&mut file)?;
+        // Opens every shard of a split checkpoint, each with its own header.
+        let mut shards = Shards::open(path)?;
         let cpu = Device::Cpu;
         let mut matrices: HashMap<String, Arc<QTensor>> = HashMap::new();
         let mut vectors: HashMap<String, Tensor> = HashMap::new();
         let mut embed = None;
 
-        let mut names: Vec<&String> = content.tensor_infos.keys().collect();
-        names.sort();
-        for name in names {
-            let info = &content.tensor_infos[name];
-            if info.shape.rank() >= 3 {
+        for (name, shard) in shards.names() {
+            let rank = shards.shape(&name).map(|s| s.rank()).unwrap_or(0);
+            if rank >= 3 {
                 // Fused expert stacks: split into per-expert matrices.
-                let qt = info
-                    .read(&mut file, content.tensor_data_offset, &cpu)
-                    .with_context(|| format!("reading {name}"))?;
+                let qt = shards.read(&name, shard, &cpu)?;
                 let layer = name
                     .strip_prefix("blk.")
                     .and_then(|r| r.split('.').next())
@@ -101,10 +97,8 @@ impl Quantized {
             }
             // Matrices are read straight onto the compute device; 1-D tensors are
             // dequantized on the host and then moved.
-            let read_dev = if info.shape.rank() >= 2 { dev } else { &cpu };
-            let qt = info
-                .read(&mut file, content.tensor_data_offset, read_dev)
-                .with_context(|| format!("reading {name}"))?;
+            let read_dev = if rank >= 2 { dev } else { &cpu };
+            let qt = shards.read(&name, shard, read_dev)?;
             if name == "token_embd.weight" {
                 embed = Some(qt.dequantize(dev)?);
                 continue;
@@ -117,9 +111,9 @@ impl Quantized {
                 );
                 continue;
             }
-            match hf_name(name) {
+            match hf_name(&name) {
                 Some(hf) => {
-                    if info.shape.rank() == 1 {
+                    if rank == 1 {
                         vectors.insert(
                             hf,
                             qt.dequantize(&cpu)?.to_dtype(DType::F32)?.to_device(dev)?,
