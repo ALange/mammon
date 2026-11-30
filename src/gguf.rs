@@ -296,6 +296,15 @@ pub(crate) fn hf_name(name: &str) -> Option<String> {
     if name == "output.weight" {
         return Some("lm_head.weight".into());
     }
+    if name == "output_hc_norm.weight" {
+        return Some("model.hyper_connection_mixer.hc_norm.weight".into());
+    }
+    if name == "output_hc_down.weight" {
+        return Some("model.hyper_connection_mixer.input_mix_weight_down.weight".into());
+    }
+    if name == "output_hc_up.weight" {
+        return Some("model.hyper_connection_mixer.input_mix_weight_up.weight".into());
+    }
     let rest = name.strip_prefix("blk.")?;
     let (layer, tail) = rest.split_once('.')?;
     let base = format!("model.layers.{layer}");
@@ -334,6 +343,25 @@ pub(crate) fn hf_name(name: &str) -> Option<String> {
         "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
         "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight",
         "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
+        // Qwen4-Exp: names read from a real qwen4exp checkpoint.
+        "hc_attn_norm.weight" => "attn_hyper_connection.hc_norm.weight",
+        "hc_attn_down.weight" => "attn_hyper_connection.input_mix_weight_down.weight",
+        "hc_attn_up.weight" => "attn_hyper_connection.input_mix_weight_up.weight",
+        "hc_attn_inject.weight" => "attn_hyper_connection.block_inject_weight.weight",
+        "hc_ffn_norm.weight" => "mlp_hyper_connection.hc_norm.weight",
+        "hc_ffn_down.weight" => "mlp_hyper_connection.input_mix_weight_down.weight",
+        "hc_ffn_up.weight" => "mlp_hyper_connection.input_mix_weight_up.weight",
+        "hc_ffn_inject.weight" => "mlp_hyper_connection.block_inject_weight.weight",
+        "indexer.q_proj.weight" => "self_attn.indexer.q_proj.weight",
+        "indexer.k_proj.weight" => "self_attn.indexer.k_proj.weight",
+        "indexer.q_norm.weight" => "self_attn.indexer.q_layernorm.weight",
+        "indexer.k_norm.weight" => "self_attn.indexer.k_layernorm.weight",
+        "ple_key.weight" => "ple.key_proj.weight",
+        "ple_value.weight" => "ple.value_proj.weight",
+        "ple_norm_key.weight" => "ple.norm_key.weight",
+        "ple_norm_query.weight" => "ple.norm_query.weight",
+        "ple_norm_conv.weight" => "ple.norm_conv.weight",
+        "ple_conv1d.weight" => "ple.conv1d.weight",
         other => return qwen4_name(layer, other),
     };
     Some(format!("{base}.{mapped}"))
@@ -517,6 +545,31 @@ fn convert_impl(path: &Path, tokenizer: Option<&Path>, write_weights: bool) -> R
                     None => eprintln!("  skipping unhandled tensor {other}"),
                 },
             }
+        }
+    }
+
+    // The converter stores the indexer as two projections; the model expects the
+    // fused (q rows, then k rows) matrix that Hugging Face uses.
+    let n_mapped_layers = out
+        .keys()
+        .filter_map(|k| k.split(".layers.").nth(1))
+        .filter_map(|rest| rest.split('.').next())
+        .filter_map(|i| i.parse::<usize>().ok())
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    for i in 0..n_mapped_layers {
+        let q = out
+            .get(&format!("model.layers.{i}.self_attn.indexer.q_proj.weight"))
+            .cloned();
+        let k = out
+            .get(&format!("model.layers.{i}.self_attn.indexer.k_proj.weight"))
+            .cloned();
+        if let (Some(q), Some(k)) = (q, k) {
+            out.insert(
+                format!("model.layers.{i}.self_attn.indexer.index_qk_proj.weight"),
+                Tensor::cat(&[&q, &k], 0)?,
+            );
         }
     }
 

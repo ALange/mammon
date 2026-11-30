@@ -120,6 +120,13 @@ pub struct Config {
     pub seed: Option<u64>,
     #[serde(default)]
     pub eos_token_id: Option<serde_json::Value>,
+    // Present when a GGUF supplies the hashed n-gram tables directly.
+    #[serde(default)]
+    pub ple_head_vocab_sizes: Option<Vec<u64>>,
+    #[serde(default)]
+    pub ple_head_offsets: Option<Vec<u64>>,
+    #[serde(default)]
+    pub ple_layer_multipliers: Option<Vec<u64>>,
     #[serde(default)]
     pub indexer_n_heads: Option<usize>,
     #[serde(default)]
@@ -2002,13 +2009,20 @@ fn load_ple(
     let mut head_vocab = Vec::with_capacity(nheads);
     let mut head_offsets = Vec::with_capacity(nheads);
     let mut total = 0u64;
-    for head in 0..nheads {
-        // Each head gets its own prime vocab size, offset by its global head index.
-        let global = ple_index as u64 * nheads as u64 + head as u64;
-        let size = nth_prime_after(base.saturating_sub(1), global + 1);
-        head_vocab.push(size);
-        head_offsets.push(total);
-        total += size;
+    // A GGUF states these directly; only derive them when absent.
+    if let (Some(v), Some(o)) = (&c.ple_head_vocab_sizes, &c.ple_head_offsets) {
+        total = o.last().copied().unwrap_or(0) + v.last().copied().unwrap_or(0);
+        head_vocab = v.clone();
+        head_offsets = o.clone();
+    } else {
+        for head in 0..nheads {
+            // Each head gets its own prime vocab size, offset by its global index.
+            let global = ple_index as u64 * nheads as u64 + head as u64;
+            let size = nth_prime_after(base.saturating_sub(1), global + 1);
+            head_vocab.push(size);
+            head_offsets.push(total);
+            total += size;
+        }
     }
     let padded = total.div_ceil(divisor) * divisor;
     let ple_dim = c.ple_embed_dim.context("PLE layer without ple_embed_dim")?;
@@ -2029,12 +2043,14 @@ fn load_ple(
             let (ch, _, k) = t.dims3()?;
             t.reshape((ch, k))?.contiguous()?
         },
-        multipliers: layer_multipliers(
-            c.vocab_size.unwrap_or(0) as u64,
-            n,
-            ple_index as u64,
-            c.seed.unwrap_or(1234),
-        ),
+        multipliers: c.ple_layer_multipliers.clone().unwrap_or_else(|| {
+            layer_multipliers(
+                c.vocab_size.unwrap_or(0) as u64,
+                n,
+                ple_index as u64,
+                c.seed.unwrap_or(1234),
+            )
+        }),
         head_vocab,
         head_offsets,
     })
