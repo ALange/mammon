@@ -1,3 +1,6 @@
+# Optional harness dependencies (numpy, torch, transformers) are not installed
+# in every environment; these scripts are excluded from import checking.
+# pyright: reportMissingImports=false
 """ErisForge ablation, driven through the library's own API.
 
 The vendored repo is used in place: its pinned torch/transformers versions differ

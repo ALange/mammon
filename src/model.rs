@@ -104,11 +104,22 @@ pub struct Config {
     #[serde(default)]
     pub ple_layer_ids: Option<Vec<usize>>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub ple_embed_dim: Option<usize>,
     #[serde(default)]
     #[allow(dead_code)]
     pub ngram_size: Option<usize>,
+    #[serde(default)]
+    pub ple_conv_kernel_size: Option<usize>,
+    #[serde(default)]
+    pub heads_per_ngram: Option<usize>,
+    #[serde(default)]
+    pub ngram_vocab_size_base: Option<usize>,
+    #[serde(default)]
+    pub make_ngram_vocab_size_divisible_by: Option<usize>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub eos_token_id: Option<serde_json::Value>,
     #[serde(default)]
     pub indexer_n_heads: Option<usize>,
     #[serde(default)]
@@ -187,6 +198,19 @@ impl Config {
     }
     pub fn is_hyper(&self) -> bool {
         self.hc_count() > 1
+    }
+    pub fn ngram_size(&self) -> usize {
+        self.ngram_size.unwrap_or(3)
+    }
+    pub fn heads_per_ngram(&self) -> usize {
+        self.heads_per_ngram.unwrap_or(8)
+    }
+    pub fn eos_id(&self) -> u64 {
+        match &self.eos_token_id {
+            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+            Some(serde_json::Value::Array(a)) => a.first().and_then(|v| v.as_u64()).unwrap_or(0),
+            _ => 0,
+        }
     }
     /// Gemma scales embeddings by sqrt(hidden) and uses `(1 + w)` RMSNorm.
     pub fn is_gemma(&self) -> bool {
@@ -375,6 +399,74 @@ impl Indexer {
     }
 }
 
+/// splitmix64, as used to derive the per-layer n-gram multipliers.
+fn splitmix64(mut v: u64) -> u64 {
+    v = v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^ (v >> 31)
+}
+
+fn is_prime(v: u64) -> bool {
+    if v < 2 {
+        return false;
+    }
+    if v.is_multiple_of(2) {
+        return v == 2;
+    }
+    let mut d = 3u64;
+    while d * d <= v {
+        if v.is_multiple_of(d) {
+            return false;
+        }
+        d += 2;
+    }
+    true
+}
+
+fn nth_prime_after(start: u64, count: u64) -> u64 {
+    let (mut prime, mut found) = (start, 0u64);
+    while found < count {
+        prime += 1;
+        while !is_prime(prime) {
+            prime += 1;
+        }
+        found += 1;
+    }
+    prime
+}
+
+/// Per-layer n-gram multipliers (odd, derived from the layer index and seed).
+fn layer_multipliers(unigram_vocab: u64, ngram_size: usize, ple_index: u64, seed: u64) -> Vec<u64> {
+    let max_long = i64::MAX as u64;
+    let multiplier_max = max_long / unigram_vocab.max(1);
+    let half_bound = (multiplier_max / 2).max(1);
+    let base_seed = seed.wrapping_add(10007u64.wrapping_mul(ple_index));
+    (0..ngram_size)
+        .map(|i| {
+            let value = base_seed.wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1));
+            2 * (splitmix64(value) % half_bound) + 1
+        })
+        .collect()
+}
+
+/// Per-layer hashed n-gram embedding (Qwen4-Exp PLE).
+#[derive(Clone)]
+pub struct Ple {
+    /// (padded_vocab, head_dim_per_ngram * ngram_heads)
+    pub embedding: Tensor,
+    pub key_proj: W,
+    pub value_proj: W,
+    pub norm_key: Tensor,
+    pub norm_query: Tensor,
+    pub norm_conv: Tensor,
+    /// depthwise causal conv over the injected features, (hc*H, k)
+    pub conv: Tensor,
+    pub multipliers: Vec<u64>,
+    pub head_vocab: Vec<u64>,
+    pub head_offsets: Vec<u64>,
+}
+
 /// QSA token indexer (Qwen4-Exp): picks which past tokens a query may attend to.
 #[derive(Clone)]
 pub struct Indexer {
@@ -394,6 +486,7 @@ pub struct Layer {
     pub hc_attn: Option<Hc>,
     pub hc_mlp: Option<Hc>,
     pub indexer: Option<Indexer>,
+    pub ple: Option<Ple>,
     /// Present on full-attention layers only (linear layers use `lin`).
     pub q: Option<W>,
     pub k: Option<W>,
@@ -445,6 +538,9 @@ pub struct Cache {
     /// Conv window and recurrent state for linear-attention layers.
     pub lin_conv: Vec<Tensor>,
     pub lin_state: Vec<Tensor>,
+    /// PLE short-conv windows and token-id windows, one per layer.
+    pub ple_conv: Vec<Tensor>,
+    pub ple_ids: Vec<Tensor>,
 }
 
 pub struct Model {
@@ -952,6 +1048,12 @@ impl Model {
                 } else {
                     None
                 },
+                ple: c
+                    .ple_layer_ids
+                    .as_ref()
+                    .and_then(|ids| ids.iter().position(|idx| *idx == i + 1))
+                    .map(|pos| load_ple(vb, c, &w, pos))
+                    .transpose()?,
                 // only full-attention layers carry the indexer
                 indexer: if c.indexer_n_heads.is_some() && !linear_layer {
                     Some(Indexer {
@@ -1064,6 +1166,8 @@ impl Model {
             len: past + t,
             lin_conv: Vec::with_capacity(cfg.num_hidden_layers),
             lin_state: Vec::with_capacity(cfg.num_hidden_layers),
+            ple_conv: Vec::with_capacity(cfg.num_hidden_layers),
+            ple_ids: Vec::with_capacity(cfg.num_hidden_layers),
         };
 
         for (i, l) in w.layers.iter().enumerate() {
@@ -1072,6 +1176,9 @@ impl Model {
             } else {
                 (&cos, &sin)
             };
+            if let Some(ple) = &l.ple {
+                x = (&x + &self.ple_forward(ple, &x, ids, i, cache.as_ref(), &mut new_cache)?)?;
+            }
             let residual = x.clone();
             let (block_in, inj) = match (hyper, &l.hc_attn) {
                 (true, Some(hc)) => self.hc_apply(hc, &x)?,
@@ -1225,10 +1332,171 @@ impl Model {
         }
     }
 
+    /// Per-layer n-gram embedding (Qwen4-Exp PLE): hashed n-grams gated against the
+    /// current streams, plus a dilated depthwise conv for local context.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::needless_range_loop)] // one index addresses several parallel arrays
+    fn ple_forward(
+        &self,
+        ple: &Ple,
+        x: &Tensor,
+        ids: &Tensor,
+        i: usize,
+        prev: Option<&Cache>,
+        new: &mut Cache,
+    ) -> Result<Tensor> {
+        let cfg = &self.cfg;
+        let (hc, hid) = (cfg.hc_count(), cfg.hidden_size);
+        let (n, hpn) = (cfg.ngram_size(), cfg.heads_per_ngram());
+        let nheads = (n - 1) * hpn;
+        let eos = cfg.eos_id() as u32;
+        let ctx_len = n - 1;
+        let ksize = cfg.ple_conv_kernel_size.unwrap_or(4);
+        let (b, t, _) = x.dims3()?;
+        let cpu = Device::Cpu;
+
+        // Token history: previous window (eos-filled) followed by these tokens.
+        let cur = ids
+            .to_dtype(DType::U32)?
+            .to_device(&cpu)?
+            .to_vec2::<u32>()?;
+        let prev_ids: Vec<Vec<u32>> = match prev.and_then(|c| c.ple_ids.get(i)) {
+            Some(st) => st.to_vec2::<u32>()?,
+            None => vec![vec![eos; ctx_len]; b],
+        };
+        let mut history: Vec<Vec<u32>> = Vec::with_capacity(b);
+        for bi in 0..b {
+            let mut row = prev_ids[bi].clone();
+            row.extend_from_slice(&cur[bi]);
+            history.push(row);
+        }
+        let hist_len = history[0].len();
+        new.ple_ids.push(
+            Tensor::from_vec(
+                history.iter().flatten().copied().collect::<Vec<u32>>(),
+                (b, hist_len),
+                &cpu,
+            )?
+            .narrow(1, hist_len - ctx_len, ctx_len)?
+            .contiguous()?,
+        );
+
+        // Shift each position back by `shift`, resetting at EOS boundaries.
+        let shifted = |shift: usize| -> Vec<Vec<u32>> {
+            history
+                .iter()
+                .map(|row| {
+                    let mut pos_eos: Vec<i64> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(p, v)| if *v == eos { p as i64 } else { -1 })
+                        .collect();
+                    let mut running = -1i64;
+                    for v in pos_eos.iter_mut() {
+                        running = running.max(*v);
+                        *v = running;
+                    }
+                    let mut prev_eos = vec![-1i64];
+                    prev_eos.extend_from_slice(&pos_eos[..pos_eos.len().saturating_sub(1)]);
+                    (0..row.len())
+                        .map(|p| {
+                            let source = p as i64 - shift as i64;
+                            let in_segment = p as i64 - (prev_eos[p] + 1);
+                            if source >= 0 && in_segment >= shift as i64 {
+                                row[source as usize]
+                            } else {
+                                eos
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let mut shifted_rows: Vec<Vec<Vec<u32>>> = Vec::with_capacity(n);
+        for shift in 0..n {
+            shifted_rows.push(if shift == 0 {
+                history.clone()
+            } else {
+                shifted(shift)
+            });
+        }
+
+        // Hashed n-gram ids: XOR of shifted tokens times per-position multipliers.
+        // the table width is already the per-head dim; the lookup yields nheads*head_dim
+        let head_dim = ple.embedding.dim(1)?;
+        let mut flat_ids: Vec<u32> = Vec::with_capacity(b * t * nheads);
+        for bi in 0..b {
+            for tp in (hist_len - t)..hist_len {
+                for ngram in 2..=n {
+                    let start = (ngram - 2) * hpn;
+                    for head in start..(start + hpn) {
+                        let mut mixed = 0u64;
+                        for pos in 0..ngram {
+                            let tok = shifted_rows[pos][bi][tp] as u64;
+                            let v = tok.wrapping_mul(ple.multipliers[pos]);
+                            mixed = if pos == 0 { v } else { mixed ^ v };
+                        }
+                        let id = mixed % ple.head_vocab[head] + ple.head_offsets[head];
+                        flat_ids.push(id as u32);
+                    }
+                }
+            }
+        }
+        let idx = Tensor::from_vec(flat_ids, (b * t * nheads,), x.device())?;
+        let emb = ple
+            .embedding
+            .index_select(&idx, 0)?
+            .reshape((b, t, nheads * head_dim))?;
+
+        let key = self.norm_grouped(&ple.key_proj.mm(&emb)?, &ple.norm_key, hid)?;
+        let value = ple.value_proj.mm(&emb)?;
+        let query = self.norm_grouped(x, &ple.norm_query, hid)?;
+        let (bb, tt) = (b, t);
+        let key = key.reshape((bb, tt, hc, hid))?;
+        let query = query.reshape((bb, tt, hc, hid))?;
+        let gate = key
+            .broadcast_mul(&query)?
+            .sum(D::Minus1)?
+            .affine(1.0 / (hid as f64).sqrt(), 0.0)?; // (b,t,hc)
+        let mag = gate
+            .abs()?
+            .maximum(&Tensor::full(1e-6f32, gate.shape(), gate.device())?.to_dtype(gate.dtype())?)?
+            .sqrt()?;
+        let gate = mag.broadcast_mul(&gate.sign()?.to_dtype(gate.dtype())?)?;
+        let gated = ops::sigmoid(&gate)?
+            .unsqueeze(3)?
+            .broadcast_mul(&value.unsqueeze(2)?)?
+            .reshape((bb, tt, hc * hid))?;
+        let normed = self.norm_grouped(&gated, &ple.norm_conv, hid)?;
+
+        // Dilated depthwise causal conv over the injected features.
+        let lag = (ksize - 1) * n;
+        let prev_c = match prev.and_then(|c| c.ple_conv.get(i)) {
+            Some(st) => st.clone(),
+            None => Tensor::zeros((bb, lag, hc * hid), normed.dtype(), normed.device())?,
+        };
+        let padded = Tensor::cat(&[&prev_c, &normed], 1)?;
+        let total = padded.dim(1)?;
+        new.ple_conv
+            .push(padded.narrow(1, total - lag, lag)?.contiguous()?);
+        let mut conv_out: Option<Tensor> = None;
+        for j in 0..ksize {
+            let tap = ple.conv.narrow(1, j, 1)?.reshape((1, 1, hc * hid))?;
+            let contrib = padded.narrow(1, j * n, tt)?.broadcast_mul(&tap)?;
+            conv_out = Some(match conv_out {
+                Some(acc) => (acc + contrib)?,
+                None => contrib,
+            });
+        }
+        let conv_out = ops::silu(&conv_out.context("empty ple conv")?)?;
+        Ok((gated + conv_out)?)
+    }
+
     /// QSA: additive mask (0 selected, -inf otherwise) for the token budget.
     ///
     /// Computed on the host: the selection is a per-query top-k over pooled key
     /// blocks, which is exact this way and cheap at prompt lengths.
+    #[allow(clippy::too_many_arguments)]
     fn qsa_mask(
         &self,
         ix: &Indexer,
@@ -1338,6 +1606,7 @@ impl Model {
         Ok(Tensor::from_vec(out, (b, 1, t, kv_len), dev)?.to_dtype(h.dtype())?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn full_attention(
         &self,
         l: &Layer,
@@ -1718,6 +1987,59 @@ impl Model {
 
 /// Dense or MoE feed-forward weights for one layer.
 #[allow(clippy::type_complexity)]
+/// Load the hashed n-gram embedding table and projections for one PLE layer.
+fn load_ple(
+    vb: &VarBuilder,
+    c: &Config,
+    w: &dyn Fn(&str) -> String,
+    ple_index: usize,
+) -> Result<Ple> {
+    let n = c.ngram_size();
+    let hpn = c.heads_per_ngram();
+    let nheads = (n - 1) * hpn;
+    let base = c.ngram_vocab_size_base.unwrap_or(20_000_000) as u64;
+    let divisor = c.make_ngram_vocab_size_divisible_by.unwrap_or(128) as u64;
+    let mut head_vocab = Vec::with_capacity(nheads);
+    let mut head_offsets = Vec::with_capacity(nheads);
+    let mut total = 0u64;
+    for head in 0..nheads {
+        // Each head gets its own prime vocab size, offset by its global head index.
+        let global = ple_index as u64 * nheads as u64 + head as u64;
+        let size = nth_prime_after(base.saturating_sub(1), global + 1);
+        head_vocab.push(size);
+        head_offsets.push(total);
+        total += size;
+    }
+    let padded = total.div_ceil(divisor) * divisor;
+    let ple_dim = c.ple_embed_dim.context("PLE layer without ple_embed_dim")?;
+    let head_dim = ple_dim / nheads;
+    Ok(Ple {
+        embedding: linear(
+            vb,
+            &w("ple.ple_embedding.ngram_embedding.weight"),
+            (padded as usize, head_dim),
+        )?,
+        key_proj: W::Dense(any_linear(vb, &w("ple.key_proj.weight"))?),
+        value_proj: W::Dense(any_linear(vb, &w("ple.value_proj.weight"))?),
+        norm_key: any_linear(vb, &w("ple.norm_key.weight"))?,
+        norm_query: any_linear(vb, &w("ple.norm_query.weight"))?,
+        norm_conv: any_linear(vb, &w("ple.norm_conv.weight"))?,
+        conv: {
+            let t = any_linear(vb, &w("ple.conv1d.weight"))?;
+            let (ch, _, k) = t.dims3()?;
+            t.reshape((ch, k))?.contiguous()?
+        },
+        multipliers: layer_multipliers(
+            c.vocab_size.unwrap_or(0) as u64,
+            n,
+            ple_index as u64,
+            c.seed.unwrap_or(1234),
+        ),
+        head_vocab,
+        head_offsets,
+    })
+}
+
 fn load_ffn(vb: &VarBuilder, c: &Config, w: &dyn Fn(&str) -> String, inter: usize) -> Result<Ffn> {
     let h = c.hidden_size;
     // The feed-forward block is `mlp` in most checkpoints and `block_sparse_moe`

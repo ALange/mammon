@@ -1,3 +1,6 @@
+# Optional harness dependencies (numpy, torch, transformers) are not installed
+# in every environment; these scripts are excluded from import checking.
+# pyright: reportMissingImports=false
 """Shared evaluation protocol for the abliteration benchmark.
 
 Every candidate is scored identically against the same base model:

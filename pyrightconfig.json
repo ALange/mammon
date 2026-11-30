@@ -1,0 +1,4 @@
+{
+  "//": "bench/ holds optional benchmark harnesses that need numpy, torch and transformers (not dependencies of this Rust crate), so they are excluded from type checking. They are syntax-checked and run manually; see bench/RESULTS.md.",
+  "exclude": ["bench", "references", "target"]
+}

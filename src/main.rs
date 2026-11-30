@@ -324,25 +324,6 @@ fn logprobs(
     Ok(out)
 }
 
-/// Architecture features Mammon has no implementation for, reported by name so a
-/// new model fails with a reason instead of a confusing serde error or, worse, a
-/// half-loaded model. Hybrid linear attention, partial rotary and gated attention
-/// outputs *are* implemented (Qwen 3.5/3.6), so they are not listed here.
-fn unsupported_features(cfg: &model::Config) -> Vec<String> {
-    let mut out = Vec::new();
-    // hyper-connections are implemented; PLE and QSA are not.
-    // PLE is only active when specific layers opt in; its sizes have defaults.
-    if cfg
-        .ple_layer_ids
-        .as_ref()
-        .is_some_and(|ids| !ids.is_empty())
-    {
-        out.push("per-layer n-gram embeddings (PLE)".to_string());
-    }
-    // QSA token-indexer is implemented; PLE n-gram embeddings are not.
-    out
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     let started = Instant::now();
@@ -413,20 +394,6 @@ fn main() -> Result<()> {
             return Err(err).context("parsing config.json (unsupported or corrupt model)");
         }
     };
-
-    // Reject architectures whose building blocks Mammon does not implement, even
-    // when the config parses cleanly: a half-understood model would load and
-    // answer wrongly, which is worse than refusing it.
-    let unimplemented = unsupported_features(&cfg);
-    if !unimplemented.is_empty() {
-        bail!(
-            "{} uses {} — Mammon does not implement this architecture.\n\
-             Supported stacks are llama/qwen2/qwen3/qwen3.5-style decoders (dense, \
-             mixture-of-experts, or hybrid gated-DeltaNet). Nothing was modified.",
-            cfg.arch(),
-            unimplemented.join(", ")
-        );
-    }
 
     let arch = cfg.arch().to_lowercase();
     let supported = [

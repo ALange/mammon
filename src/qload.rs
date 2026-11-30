@@ -279,6 +279,7 @@ impl Model {
                 hc_attn: None,
                 hc_mlp: None,
                 indexer: None,
+                ple: None,
                 layer_scalar: q.vec_opt(&f("layer_scalar")),
             });
         }

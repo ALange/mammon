@@ -185,24 +185,19 @@ Numbers here come from runs on this repo, not from a model card.
 | qwen3.5 / qwen3.6 (`qwen35moe`) | hybrid gated-DeltaNet + full attention, partial RoPE, fused q+gate, 256-expert MoE |
 | GGUF | any of the above, Q4_0…Q6_K / F16 / BF16 |
 
-**Qwen4‑Exp** (`qwen4_exp`) is supported except for its per-layer n‑gram
-embeddings (PLE). Implemented and validated against a reference model:
-hyper‑connections (the `hc_count` parallel residual streams — grouped `(1+w)`
-norms, low‑rank `silu`/`sigmoid` mixing, per‑stream injection and the final
-mix‑down) and the QSA token indexer (visible keys pooled into blocks, layer-normed
-and rotated at the block start, scored with `Σ_heads relu(q·k)/√hd`, the top‑k
-blocks plus the trailing partial block kept, and the resulting mask added to the
-causal mask). A tiny `Qwen4ExpTextModel` (`hc_count=2`, indexer enabled) matches
-logits exactly. `model.norm` and the per-layer norms are correctly treated as
-absent: Qwen4‑Exp normalises inside the hyper-connection mixers.
+**Qwen4‑Exp** (`qwen4_exp`) is fully supported: hyper‑connections (`hc_count`
+parallel residual streams with grouped `(1+w)` norms, low‑rank `silu`/`sigmoid`
+mixing, per‑stream injection and a final mix‑down), the QSA token indexer (visible
+keys pooled into blocks, layer‑normed and rotated at the block start, `Σ_heads
+relu(q·k)/√hd` scored, top‑k blocks plus the trailing partial block kept, mask added
+to the causal mask) and PLE per‑layer n‑gram embeddings (per‑layer prime vocab
+sizes derived by splitmix64 multipliers, gated injection per residual stream, then a
+dilated depthwise conv).
 
-If a checkpoint opts into PLE (`ple_layer_ids` non-empty) Mammon refuses it by
-name, because the hashed n‑gram tables are not implemented:
-
-```text
-Error: Qwen4ExpForCausalLM uses per-layer n-gram embeddings (PLE) — Mammon does
-not implement this architecture.
-```
+Validated against a reference model: a tiny `Qwen4ExpTextModel` with
+`hc_count=2`, the indexer enabled and `ple_layer_ids=[1]` matches logits exactly
+(`82965 / 63773 / 374`). `model.norm` and the per‑layer norms are correctly treated
+as absent — Qwen4‑Exp normalises inside the hyper‑connection mixers.
 
 ## Platform notes
 
