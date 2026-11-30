@@ -276,6 +276,8 @@ impl Model {
                 q_norm: q.vec_opt(&f("self_attn.q_norm.weight")),
                 k_norm: q.vec_opt(&f("self_attn.k_norm.weight")),
                 ffn,
+                hc_attn: None,
+                hc_mlp: None,
                 layer_scalar: q.vec_opt(&f("layer_scalar")),
             });
         }
@@ -288,6 +290,7 @@ impl Model {
             embed: q.embed.clone(),
             layers,
             norm: q.vec(&format!("{prefix}.norm.weight"))?,
+            hc_out: None,
             lm_head,
         })
     }

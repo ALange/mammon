@@ -330,9 +330,7 @@ fn logprobs(
 /// outputs *are* implemented (Qwen 3.5/3.6), so they are not listed here.
 fn unsupported_features(cfg: &model::Config) -> Vec<String> {
     let mut out = Vec::new();
-    if cfg.hc_count.is_some() || cfg.hc_lowrank.is_some() {
-        out.push("hyper-connections (multiple residual streams)".to_string());
-    }
+    // hyper-connections are implemented; PLE and QSA are not.
     if cfg.ple_layer_ids.is_some() || cfg.ple_embed_dim.is_some() || cfg.ngram_size.is_some() {
         out.push("per-layer n-gram embeddings (PLE)".to_string());
     }

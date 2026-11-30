@@ -97,7 +97,9 @@ pub struct Config {
     // Qwen4-Exp: recognised so it can be rejected with a reason, not mis-parsed.
     #[serde(default)]
     pub hc_count: Option<usize>,
+    /// Informational: the low-rank width is implied by the checkpoint tensors.
     #[serde(default)]
+    #[allow(dead_code)]
     pub hc_lowrank: Option<usize>,
     #[serde(default)]
     pub ple_layer_ids: Option<Vec<usize>>,
@@ -168,6 +170,13 @@ impl Config {
     }
     pub fn attn_q_gate(&self) -> bool {
         self.attn_output_gate.unwrap_or(false)
+    }
+    /// Number of parallel residual streams (Qwen4-Exp hyper-connections).
+    pub fn hc_count(&self) -> usize {
+        self.hc_count.unwrap_or(1)
+    }
+    pub fn is_hyper(&self) -> bool {
+        self.hc_count() > 1
     }
     /// Gemma scales embeddings by sqrt(hidden) and uses `(1 + w)` RMSNorm.
     pub fn is_gemma(&self) -> bool {
@@ -332,12 +341,26 @@ pub struct LinearAttn {
     pub out: W,
 }
 
+/// Hyper-connection mixer (Qwen4-Exp): turns `hc_count` parallel residual
+/// streams into one block input, and scatters the block output back into them.
+#[derive(Clone)]
+pub struct Hc {
+    /// norm over each stream separately, scaled by (1 + w)
+    pub norm: Tensor,
+    pub mix_down: W,
+    pub mix_up: W,
+    /// per-stream injection weights; absent on the final mix-down
+    pub inject: Option<W>,
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub ln1: Tensor,
     pub ln2: Tensor,
     pub ln3: Option<Tensor>,
     pub ln4: Option<Tensor>,
+    pub hc_attn: Option<Hc>,
+    pub hc_mlp: Option<Hc>,
     /// Present on full-attention layers only (linear layers use `lin`).
     pub q: Option<W>,
     pub k: Option<W>,
@@ -375,6 +398,8 @@ pub struct Weights {
     pub embed: Tensor,
     pub layers: Vec<Layer>,
     pub norm: Tensor,
+    /// Final hyper-connection mix-down (Qwen4-Exp); replaces `norm` when present.
+    pub hc_out: Option<Hc>,
     /// `None` when tied to the embedding matrix.
     pub lm_head: Option<W>,
 }
@@ -564,6 +589,15 @@ fn repeat_heads(x: &Tensor, rep: usize) -> Result<Tensor> {
     Ok(x.unsqueeze(2)?
         .repeat((1, 1, rep, 1, 1))?
         .reshape((b, h * rep, t, d))?)
+}
+
+/// Scatter a block output (b,t,H) back into `hc` residual streams (b,t,hc*H).
+fn inject_streams(out: &Tensor, inj: &Tensor, hc: usize, hidden: usize) -> Result<Tensor> {
+    let (b, t, _) = out.dims3()?;
+    Ok(out
+        .unsqueeze(2)?
+        .broadcast_mul(&inj.unsqueeze(3)?)?
+        .reshape((b, t, hc * hidden))?)
 }
 
 fn last_row(x: &Tensor) -> Result<Tensor> {
@@ -767,6 +801,18 @@ impl Model {
         let prefix = layer_prefix(vb);
         let embed = linear(vb, &format!("{prefix}.embed_tokens.weight"), (vocab, h))?;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        let hc = |name: &str| -> Result<Hc> {
+            Ok(Hc {
+                norm: any_linear(vb, &format!("{name}.hc_norm.weight"))?,
+                mix_down: W::Dense(any_linear(vb, &format!("{name}.input_mix_weight_down.weight"))?),
+                mix_up: W::Dense(any_linear(vb, &format!("{name}.input_mix_weight_up.weight"))?),
+                inject: vb
+                    .contains_tensor(&format!("{name}.block_inject_weight.weight"))
+                    .then(|| any_linear(vb, &format!("{name}.block_inject_weight.weight")))
+                    .transpose()?
+                    .map(W::Dense),
+            })
+        };
         for i in 0..c.num_hidden_layers {
             let p = format!("{prefix}.layers.{i}");
             let w = |n: &str| format!("{p}.{n}");
@@ -835,6 +881,16 @@ impl Model {
                 q_norm: optional(vb, &w("self_attn.q_norm.weight"), hd)?,
                 k_norm: optional(vb, &w("self_attn.k_norm.weight"), hd)?,
                 ffn,
+                hc_attn: if c.is_hyper() {
+                    Some(hc(&w("attn_hyper_connection"))?)
+                } else {
+                    None
+                },
+                hc_mlp: if c.is_hyper() {
+                    Some(hc(&w("mlp_hyper_connection"))?)
+                } else {
+                    None
+                },
                 layer_scalar: optional(vb, &w("layer_scalar"), 1)?,
                 lin,
             });
@@ -849,6 +905,11 @@ impl Model {
             embed,
             layers,
             norm,
+            hc_out: if c.is_hyper() {
+                Some(hc(&format!("{prefix}.hyper_connection_mixer"))?)
+            } else {
+                None
+            },
             lm_head,
         })
     }
@@ -902,11 +963,17 @@ impl Model {
 
         let cfg = &self.cfg;
         let act = cfg.act();
+        let hyper = cfg.is_hyper();
 
         let mut x = x_pre;
         if cfg.is_gemma() {
             // Gemma scales embeddings by sqrt(hidden_size) before the first block.
             x = x.affine((cfg.hidden_size as f64).sqrt(), 0.0)?;
+        }
+        if cfg.is_hyper() {
+            // Hyper-connections start as `hc_count` identical copies of the embedding.
+            let tiles: Vec<&Tensor> = vec![&x; cfg.hc_count()];
+            x = Tensor::cat(&tiles, D::Minus1)?;
         }
         let mut residuals = Vec::with_capacity(cfg.num_hidden_layers + 1);
         if capture {
@@ -932,7 +999,11 @@ impl Model {
                 (&cos, &sin)
             };
             let residual = x.clone();
-            let h = self.norm(&x, &l.ln1)?;
+            let (block_in, inj) = match (hyper, &l.hc_attn) {
+                (true, Some(hc)) => self.hc_apply(hc, &x)?,
+                _ => (x.clone(), None),
+            };
+            let h = self.norm(&block_in, &l.ln1)?;
 
             let mixer = match &l.lin {
                 Some(lin) => {
@@ -951,23 +1022,27 @@ impl Model {
                     &mut new_cache,
                 )?,
             };
-            x = (&residual + &mixer)?;
+            x = self.hc_block_add(&residual, &mixer, &inj)?;
 
             let residual = x.clone();
+            let (block_in, inj) = match (hyper, &l.hc_mlp) {
+                (true, Some(hc)) => self.hc_apply(hc, &x)?,
+                _ => (x.clone(), None),
+            };
             let pre = if l.ln3.is_some() {
                 l.ln3.as_ref()
             } else {
                 Some(&l.ln2)
             };
             let h2 = match pre {
-                Some(p) => self.norm(&x, p)?,
-                None => x.clone(),
+                Some(p) => self.norm(&block_in, p)?,
+                None => block_in.clone(),
             };
             let mut ff = self.ffn(l, &h2, act)?;
             if let (true, Some(post)) = (l.ln3.is_some(), &l.ln4) {
                 ff = self.norm(&ff, post)?;
             }
-            x = (&residual + &ff)?;
+            x = self.hc_block_add(&residual, &ff, &inj)?;
             if let Some(s) = &l.layer_scalar {
                 x = x.broadcast_mul(s)?;
             }
@@ -984,12 +1059,18 @@ impl Model {
 
         *cache = Some(new_cache);
 
-        let mut hf_out = self.norm(&last_row(&x)?, &w.norm)?;
+        // Qwen4-Exp mixes the hyper-connection streams back to hidden_size here;
+        // the mixer carries its own norm, so `model.norm` is not applied.
+        let hf_out = match (&w.hc_out, cfg.is_hyper()) {            (Some(hc), true) => {
+                let (mixed, _) = self.hc_apply(hc, &x)?;
+                last_row(&mixed)?
+            }
+            _ => self.norm(&last_row(&x)?, &w.norm)?,
+        };
         let logits = match &w.lm_head {
             Some(head) => head.mm(&hf_out)?,
             None => hf_out.matmul(&w.embed.t()?)?,
         };
-        let _ = &mut hf_out;
         let logits = match self.cfg.final_logit_softcapping {
             // Gemma 2 caps the output logits too.
             Some(cap) => logits
@@ -1003,6 +1084,53 @@ impl Model {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// RMSNorm applied per residual stream, then scaled by `(1 + weight)`.
+    fn norm_grouped(&self, x: &Tensor, w: &Tensor, group: usize) -> Result<Tensor> {
+        let dims = x.dims().to_vec();
+        let last = *dims.last().unwrap_or(&0);
+        let mut grouped_shape = dims[..dims.len() - 1].to_vec();
+        grouped_shape.push(last / group);
+        grouped_shape.push(group);
+        let grouped = x.reshape(grouped_shape.as_slice())?;
+        let rms = grouped.sqr()?.mean_keepdim(D::Minus1)?;
+        let normed = grouped.broadcast_div(&(rms + self.cfg.eps() as f64)?.sqrt()?)?;
+        let mut flat_shape = dims[..dims.len() - 1].to_vec();
+        flat_shape.push(last);
+        let normed = normed.reshape(flat_shape.as_slice())?;
+        Ok(normed.broadcast_mul(&(w.affine(1.0, 1.0))?)?)
+    }
+
+    /// Hyper-connection: mix `hc_count` residual streams into one block input and
+    /// return the per-stream injection weights for the block's output.
+    fn hc_apply(&self, hc: &Hc, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let hc_count = self.cfg.hc_count();
+        let (b, t, _) = x.dims3()?;
+        let normed = self.norm_grouped(x, &hc.norm, self.cfg.hidden_size)?;
+        let low = hc.mix_down.mm(&normed)?.affine(1.0 / hc_count as f64, 0.0)?;
+        let mixed_w = ops::sigmoid(&hc.mix_up.mm(&ops::silu(&low)?)?)?;
+        let mixed_w = mixed_w.reshape((b, t, hc_count, self.cfg.hidden_size))?;
+        let streams = normed.reshape((b, t, hc_count, self.cfg.hidden_size))?;
+        let mixed = mixed_w.broadcast_mul(&streams)?.mean(2)?;
+        let inject = match &hc.inject {
+            Some(w) => {
+                let l = w.mm(&normed)?.affine(1.0 / hc_count as f64, 0.0)?;
+                Some(ops::sigmoid(&l)?.affine(2.0, 0.0)?)
+            }
+            None => None,
+        };
+        Ok((mixed, inject))
+    }
+
+    /// Add a block output back into the residual, scattering it across streams
+    /// when hyper-connections are active.
+    fn hc_block_add(&self, residual: &Tensor, out: &Tensor, inj: &Option<Tensor>) -> Result<Tensor> {
+        match inj {
+            Some(i) => Ok((residual
+                + &inject_streams(out, i, self.cfg.hc_count(), self.cfg.hidden_size)?)?),
+            None => Ok((residual + out)?),
+        }
+    }
+
     fn full_attention(
         &self,
         l: &Layer,
