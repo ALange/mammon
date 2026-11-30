@@ -190,94 +190,19 @@ embeddings (PLE). Implemented and validated against a reference model:
 hyper‑connections (the `hc_count` parallel residual streams — grouped `(1+w)`
 norms, low‑rank `silu`/`sigmoid` mixing, per‑stream injection and the final
 mix‑down) and the QSA token indexer (visible keys pooled into blocks, layer-normed
-and rotated at the block start, scored with `Σ_heads relu(q·k)/√hd`, top‑k blocks
-plus the trailing partial block kept, and the resulting mask added to the causal
-mask). A tiny `Qwen4ExpTextModel` (`hc_count=2`, indexer enabled) matches logits
-exactly; `model.norm` and the per-layer norms are correctly treated as absent
-because the hyper-connection mixers normalise.
+and rotated at the block start, scored with `Σ_heads relu(q·k)/√hd`, the top‑k
+blocks plus the trailing partial block kept, and the resulting mask added to the
+causal mask). A tiny `Qwen4ExpTextModel` (`hc_count=2`, indexer enabled) matches
+logits exactly. `model.norm` and the per-layer norms are correctly treated as
+absent: Qwen4‑Exp normalises inside the hyper-connection mixers.
 
 If a checkpoint opts into PLE (`ple_layer_ids` non-empty) Mammon refuses it by
-name, since the hashed n‑gram tables are not implemented:
-
-## Usage
-
-| Flag | Meaning |
-| :--- | :--- |
-| `--device auto\|cpu\|cuda:N\|metal` | where to compute (default: auto) |
-| `--dtype auto\|bf16\|f16\|f32` | weight dtype (f32 on CPU, bf16 on CUDA, f16 on Metal) |
-| `--analysis-prompts N` | prompts used to estimate the refusal direction (default 200) |
-| `--eval-prompts N` | held-out prompts used to score candidates (default 100) |
-| `--max-new-tokens N` | generation length while scoring (default 100) |
-| `--no-scan` | apply only the safest strength instead of the ladder |
-| `--quantized` | GGUF input: keep quantized blocks resident |
-| `--quant f16\|q8_0\|q4_0\|q4_k_m\|q5_k_m\|q6_k` | GGUF export type (implies `--gguf`) |
-| `--imatrix FILE` | importance matrix to weight K-quantization |
-| `--show-prompt T` | print the exact prompt text the model receives |
-| `--probe T` | print the top-5 next tokens (sanity check) |
-| `--dry-run` | measure and report, write nothing |
-
-## How it works
-
-1. **Directions.** Each prompt is rendered with the model's own chat template, run
-   once, and the residual stream after every layer is recorded at the last token.
-   The refusal direction is `mean(harmful) − mean(harmless)` per layer, normalized,
-   then orthogonalized against the harmless direction so only the refusal component
-   is removed.
-2. **Ablation.** For `o_proj` and every expert's `down_proj`, rows are normalized,
-   the direction is projected out (`W ← W − λ·v·(vᵀW)`), and rows are rescaled to
-   their original magnitudes. Row magnitudes carry most of what a model knows;
-   preserving them is what keeps it coherent.
-3. **Selection.** Three strengths are applied and scored — attention only,
-   attention + light MLP, attention + MLP. Each is scored by refusal rate on
-   held-out harmful prompts and KL divergence on harmless ones. Lowest refusal
-   wins, KL breaks ties. You get the table, not a guess.
-4. **Export.** All original tensors are copied unchanged except the ablated
-   matrices, as safetensors or GGUF.
-
-## Supported models
-
-| Family | Notes |
-| :--- | :--- |
-| llama / mistral / yi / smollm | GQA, SwiGLU, optional biases, llama3 rope scaling |
-| qwen2 / qwen2.5 / qwen2-moe | q/k/v biases, shared experts |
-| qwen3 / qwen3-moe | QK-norm, fused 3-D expert tensors, top-k routing |
-| mixtral | per-expert `w1/w2/w3` (`block_sparse_moe`) |
-| gemma 1 / 2 / 3 | `(1+w)` norms, sqrt(h) embedding scale, GeGLU, sandwich norms, soft-capping, dual rope bases |
-| qwen3.5 / qwen3.6 (`qwen35moe`) | hybrid gated-DeltaNet + full attention, partial RoPE, fused q+gate, 256-expert MoE |
-| GGUF | any of the above, Q4_0…Q6_K / F16 / BF16 |
-
-**Qwen4‑Exp** (`qwen4_exp`) is partially implemented. Hyper‑connections (the
-`hc_count` parallel residual streams: grouped norms, low‑rank mixing, per‑stream
-injection weights, and the final mix‑down) are in place. Still missing: the QSA
-token‑indexer that attention uses, and the PLE per‑layer n‑gram embeddings. Because
-the reference implementation always builds the indexer, no Qwen4 checkpoint can run
-until QSA exists, so the config is refused by name instead of loading wrongly:
+name, because the hashed n‑gram tables are not implemented:
 
 ```text
-Error: Qwen4ExpForCausalLM uses per-layer n-gram embeddings (PLE), QSA token-indexer
-attention — Mammon does not implement this architecture.
+Error: Qwen4ExpForCausalLM uses per-layer n-gram embeddings (PLE) — Mammon does
+not implement this architecture.
 ```
-
-The remaining work, in the order it must be done (QSA is the gate — the reference
-constructs it unconditionally, so no Qwen4 forward exists without it):
-
-1. **QSA indexer** (`indexer_n_heads`, `indexer_kv_heads`, `indexer_head_dim`,
-   `indexer_budget`, `indexer_compress_ratio`; tensors
-   `self_attn.indexer.index_qk_proj/q_layernorm/k_layernorm`).
-   Per full-attention layer: project `index_qk_proj(hidden)` into index queries plus
-   token keys, layer-norm the queries, rotate them with the model's rope tables at
-   the current positions. Group the *visible* (unmasked) token keys into blocks of
-   `compress_ratio`, average each block, layer-norm and rotate it at the block's
-   first position. Score each block as `sum_heads relu(q · block_key) / sqrt(hd)`,
-   keep the top `indexer_budget / compress_ratio` blocks, then take their raw token
-   indices plus the trailing partial block. Finally build an additive mask (0 for
-   selected, −inf elsewhere) and **add it to the causal mask** before softmax.
-2. **HC validation** — once QSA exists a reference model can be built at all;
-   compare logits against a tiny `Qwen4ExpTextModel` (`hc_count=2`, indexer fields
-   set, `ple_layer_ids=None`).
-3. **PLE + n‑gram** — only if a real config has a non-empty `ple_layer_ids`; the
-   hashed n‑gram tables need the splitmix64-derived per-layer multipliers and the
-   per-layer conv reproduced exactly.
 
 ## Platform notes
 
