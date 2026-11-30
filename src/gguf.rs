@@ -537,11 +537,20 @@ fn insert_qwen4_meta(
         ("ple.ngram_size", "ngram_size"),
         ("ple.heads_per_ngram", "heads_per_ngram"),
         ("ple.conv_kernel", "ple_conv_kernel_size"),
-        ("embedding_length_per_layer_input", "ple_embed_dim"),
     ] {
         if let Some(v) = scalar(meta, &key(suffix)) {
             obj.insert(field.into(), serde_json::json!(v as usize));
         }
+    }
+    // GGUF stores the per-head row width; the config's ple_embed_dim is the width
+    // of the PLE embedding, i.e. all heads concatenated (ggml reshapes to
+    // ple_head_dim * n_heads before ple_key/ple_value).
+    let per_head = scalar(meta, &key("embedding_length_per_layer_input")).map(|v| v as usize);
+    let ngram = scalar(meta, &key("ple.ngram_size")).map(|v| v as usize);
+    let hpn = scalar(meta, &key("ple.heads_per_ngram")).map(|v| v as usize);
+    if let (Some(row), Some(n), Some(h)) = (per_head, ngram, hpn) {
+        let nheads = n.saturating_sub(1) * h;
+        obj.insert("ple_embed_dim".into(), serde_json::json!(row * nheads));
     }
     let ratio = ints(meta, &key("attention.compress_ratios"))
         .into_iter()
@@ -1160,7 +1169,8 @@ mod qwen4_real_meta_tests {
         assert_eq!(c.ngram_size, Some(3));
         assert_eq!(c.heads_per_ngram, Some(8));
         assert_eq!(c.ple_conv_kernel_size, Some(4));
-        assert_eq!(c.ple_embed_dim, Some(160));
+        // GGUF row width is per-head (160); the config wants all 16 heads (2560).
+        assert_eq!(c.ple_embed_dim, Some(2560));
         assert_eq!(c.ple_layer_multipliers.as_ref().map(Vec::len), Some(3));
         // Full attention every 4th block; the indexer lives there.
         assert!(c.is_linear_layer(2));
